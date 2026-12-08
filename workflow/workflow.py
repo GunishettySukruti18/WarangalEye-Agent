@@ -167,11 +167,15 @@ def build_workflow():
 
 
 # Run the complete workflow
+
 def run_warangaleye():
 
     print("\n======================================")
     print("     WARANGALEYE AGENT STARTED")
     print("======================================")
+
+    # Initialize database before starting the workflow
+    initialize_database()
 
     app = build_workflow()
 
@@ -182,8 +186,6 @@ def run_warangaleye():
     print("======================================")
 
     print(f"Email sent: {result.get('email_sent', False)}")
-
-    return result
 
 
 if __name__ == "__main__":
