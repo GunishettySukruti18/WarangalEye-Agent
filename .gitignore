@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .env
 *.db
+!database/warangaleye.db
 logs/
 .pytest_cache/
 .coverage

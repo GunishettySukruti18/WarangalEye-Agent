@@ -17,6 +17,14 @@ jobs:
       - name: Checkout project
         uses: actions/checkout@v4
 
+      - name: Restore hospital database
+        uses: actions/cache@v4
+        with:
+          path: database/warangaleye.db
+          key: warangaleye-db-${{ github.run_id }}
+          restore-keys: |
+            warangaleye-db-
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

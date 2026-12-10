@@ -28,13 +28,42 @@ def format_evidence(evidence):
 
 def generate_email_digest(
     hospitals: list[Hospital],
-    changes: list[dict] | None = None
+    changes: list[dict] | None = None,
+    fresh_hospital_names: list[str] | None = None,
+    research_status: str = "successful"
 ):
     """Generate an HTML email containing hospital information."""
+
+    fresh_hospital_names = {
+        name.strip().lower()
+        for name in (fresh_hospital_names or [])
+    }
+
+    if research_status == "successful":
+        research_notice = (
+            "<p style='color: #16803c;'>"
+            "Today's research successfully updated hospital records."
+            "</p>"
+        )
+    else:
+        research_notice = (
+            "<p style='color: #b7791f; font-weight: bold;'>"
+            "No hospital records were successfully updated today. "
+            "This digest contains previously saved information."
+            "</p>"
+        )
 
     hospital_sections = ""
 
     for hospital in hospitals:
+        hospital_key = hospital.hospital_name.value.strip().lower()
+
+        if hospital_key in fresh_hospital_names:
+            freshness_status = "Updated today"
+            status_color = "#16803c"
+        else:
+            freshness_status = "Previously saved"
+            status_color = "#b7791f"
 
         facilities = ""
 
@@ -67,6 +96,10 @@ def generate_email_digest(
         hospital_sections += f"""
         <div class="hospital">
             <h2>{format_evidence(hospital.hospital_name)}</h2>
+
+            <p style="color: {status_color}; font-weight: bold;">
+                Record status: {freshness_status}
+            </p>
 
             <p><strong>Address:</strong>
                 {format_evidence(hospital.address)}</p>
@@ -137,6 +170,8 @@ def generate_email_digest(
                for Warangal, Telangana.</p>
 
             <hr>
+
+            {research_notice}
 
             <h2>Eye Hospitals</h2>
             {hospital_sections}

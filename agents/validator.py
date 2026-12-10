@@ -1,14 +1,21 @@
 
 """
 Validation agent for WarangalEye Agent.
-Checks hospital data and its source URLs.
+Checks hospital and doctor data against their respective source URLs.
 """
 
 from schemas.hospital import Hospital
 
 
-def validate_hospital(hospital: Hospital, allowed_urls: list[str]):
-    """Validate hospital information and its source URLs."""
+def validate_hospital(
+    hospital: Hospital,
+    hospital_urls: list[str],
+    doctor_urls: list[str] | None = None
+):
+    """Validate hospital and doctor evidence against separate sources."""
+
+    if doctor_urls is None:
+        doctor_urls = []
 
     errors = []
 
@@ -16,8 +23,8 @@ def validate_hospital(hospital: Hospital, allowed_urls: list[str]):
     if hospital.hospital_name.value == "Not available":
         errors.append("Hospital name is missing.")
 
-    # Check all evidence fields
-    evidence_fields = [
+    # Hospital-level evidence
+    hospital_fields = [
         hospital.hospital_name,
         hospital.address,
         hospital.contact_number,
@@ -27,43 +34,52 @@ def validate_hospital(hospital: Hospital, allowed_urls: list[str]):
         hospital.rating
     ]
 
-    # Include facilities
-    evidence_fields.extend(hospital.facilities)
+    hospital_fields.extend(hospital.facilities)
 
-    # Include doctor information
+    for field in hospital_fields:
+        if field.value == "Not available":
+            continue
+
+        if not field.source_url:
+            errors.append(
+                f"Missing source URL for hospital information: {field.value}"
+            )
+        elif field.source_url not in hospital_urls:
+            errors.append(
+                f"Unapproved hospital source URL: {field.source_url}"
+            )
+
+    # Doctor-level evidence
     for doctor in hospital.doctors:
-        evidence_fields.extend([
+        doctor_fields = [
             doctor.name,
             doctor.qualification,
             doctor.specialization,
             doctor.experience,
             doctor.consultation_timings
-        ])
+        ]
 
-    # Validate source URLs
-    for field in evidence_fields:
-        if field.value != "Not available":
+        for field in doctor_fields:
+            if field.value == "Not available":
+                continue
+
             if not field.source_url:
                 errors.append(
-                    f"Missing source URL for: {field.value}"
+                    f"Missing source URL for doctor information: {field.value}"
                 )
-            elif field.source_url not in allowed_urls:
+            elif field.source_url not in doctor_urls:
                 errors.append(
-                    f"Unapproved source URL: {field.source_url}"
+                    f"Unapproved doctor source URL: {field.source_url}"
                 )
 
     # Check hospital-level source URLs
     for url in hospital.source_urls:
-        if url not in allowed_urls:
-            errors.append(f"Unapproved hospital source: {url}")
-
-    if errors:
-        return {
-            "valid": False,
-            "errors": errors
-        }
+        if url not in hospital_urls:
+            errors.append(
+                f"Unapproved hospital source: {url}"
+            )
 
     return {
-        "valid": True,
-        "errors": []
+        "valid": len(errors) == 0,
+        "errors": errors
     }

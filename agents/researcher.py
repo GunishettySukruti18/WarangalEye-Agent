@@ -62,3 +62,23 @@ def research_all():
         "hospital_results": hospitals,
         "doctor_results": doctors
     }
+
+
+def research_doctors_for_hospital(hospital_name):
+    """Find doctors specifically associated with a hospital."""
+
+    print(f"\nSearching doctors at: {hospital_name}")
+
+    query = (
+        f"Ophthalmologists doctors working at {hospital_name} "
+        f"Warangal Telangana qualifications consultation timings"
+    )
+
+    results = search_web(query, max_results=3)
+
+    print(
+        f"Found {len(results)} doctor-related sources "
+        f"for {hospital_name}."
+    )
+
+    return results
