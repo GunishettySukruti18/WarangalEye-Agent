@@ -5,8 +5,10 @@ Generates a professional HTML email digest.
 """
 
 from html import escape
-from schemas.hospital import Hospital
+from urllib.parse import urlparse
 
+from schemas.hospital import Hospital
+from database.db import ROSTER_RULES, is_official_branch_url
 
 
 def format_evidence(evidence):
@@ -25,6 +27,41 @@ def format_evidence(evidence):
     return value
 
 
+def is_verified_doctor_for_hospital(doctor, hospital):
+    """Check whether a doctor has a valid association with the hospital."""
+
+    association = doctor.hospital_association
+    association_value = association.value.strip()
+
+    if not association_value or association_value == "Not available":
+        return False
+
+    hospital_key = hospital.hospital_name.value.strip().lower()
+    roster_rule = ROSTER_RULES.get(hospital_key)
+
+    # Strict verification for hospitals with official branch rosters.
+    if roster_rule:
+
+        return (
+            association_value.lower() == roster_rule["association"].lower()
+            and bool(doctor.source_urls)
+            and all(
+                is_official_branch_url(url, roster_rule)
+                for url in doctor.source_urls
+            )
+            and is_official_branch_url(
+                association.source_url,
+                roster_rule
+            )
+        )
+
+    # Existing association-based behavior for other hospitals.
+    return bool(
+        association.source_url
+        and association.source_url.startswith(("https://", "http://"))
+        and doctor.source_urls
+    )
+
 
 def generate_email_digest(
     hospitals: list[Hospital],
@@ -39,23 +76,47 @@ def generate_email_digest(
         for name in (fresh_hospital_names or [])
     }
 
+
+
     if research_status == "successful":
-        research_notice = (
+        if fresh_hospital_names:
+            research_notice = (
             "<p style='color: #16803c;'>"
-            "Today's research successfully updated hospital records."
+            "Today's research completed successfully. "
+            "New or updated hospital records were found."
             "</p>"
         )
+        else:
+            research_notice = (
+            "<p style='color: #087f8c;'>"
+            "Today's research completed successfully. "
+            "No changes were detected in the hospital records."
+            "</p>"
+        )
+
+    elif research_status == "partial":
+        research_notice = (
+            "<p style='color: #b7791f; font-weight: bold;'>"
+            "Today's research was partially completed. "
+            "Some searches failed. This digest may not contain "
+            "all available hospital information."
+            "</p>"
+        )
+
     else:
         research_notice = (
             "<p style='color: #b7791f; font-weight: bold;'>"
-            "No hospital records were successfully updated today. "
+            "Today's research could not be completed successfully. "
             "This digest contains previously saved information."
             "</p>"
         )
 
+
+
     hospital_sections = ""
 
     for hospital in hospitals:
+
         hospital_key = hospital.hospital_name.value.strip().lower()
 
         if hospital_key in fresh_hospital_names:
@@ -78,20 +139,29 @@ def generate_email_digest(
         doctors = ""
 
         for doctor in hospital.doctors:
+
+            if not is_verified_doctor_for_hospital(doctor, hospital):
+                continue
+
             doctors += f"""
-            <div class="doctor">
-                <strong>{format_evidence(doctor.name)}</strong>
-                <p>Qualification: {format_evidence(doctor.qualification)}</p>
-                <p>Specialization: {format_evidence(doctor.specialization)}</p>
-                <p>Experience: {format_evidence(doctor.experience)}</p>
-                <p>Consultation Timings:
-                    {format_evidence(doctor.consultation_timings)}
-                </p>
-            </div>
+                <div class="doctor">
+                    <strong>{format_evidence(doctor.name)}</strong>
+                    <p>Qualification: {format_evidence(doctor.qualification)}</p>
+                    <p>Specialization: {format_evidence(doctor.specialization)}</p>
+                    <p>Experience: {format_evidence(doctor.experience)}</p>
+                    <p>Hospital Association:
+                        {format_evidence(doctor.hospital_association)}
+                    </p>
+                    <p>Consultation Timings:
+                        {format_evidence(doctor.consultation_timings)}
+                    </p>
+                </div>
             """
 
         if not doctors:
-            doctors = "<p>No doctor details found.</p>"
+            doctors = (
+                "<p>No verified doctor association details found.</p>"
+            )
 
         hospital_sections += f"""
         <div class="hospital">
@@ -130,6 +200,7 @@ def generate_email_digest(
     change_sections = ""
 
     for change in changes or []:
+
         change_items = "".join(
             f"<li>{escape(str(item))}</li>"
             for item in change.get("changes", [])

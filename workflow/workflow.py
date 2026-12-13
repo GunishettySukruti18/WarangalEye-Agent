@@ -28,27 +28,50 @@ from database.db import initialize_database, save_hospital, get_all_hospitals
 # Shared state passed between workflow agents
 class WarangalEyeState(TypedDict, total=False):
     search_results: list
+    hospital_successful_searches: int
+    hospital_failed_searches: int
     doctor_search_results: list
     hospitals: list
     valid_hospitals: list
     validation_errors: list
     changes: list
     fresh_hospital_names: list
+    save_results: list
     saved_hospitals: list
     html_content: str
     email_sent: bool
+    research_status: str
 
 
 # STEP 1: Research Agent
+
 def research_node(state: WarangalEyeState):
     print("\n[Researcher] Searching for eye hospitals...")
 
-    results = research_eye_hospitals()
+    report = research_eye_hospitals()
 
-    return {"search_results": results}
+    successful = report["successful_searches"]
+    failed = report["failed_searches"]
 
+    if successful == 0:
+        status = "failed"
+    elif failed > 0:
+        status = "partial"
+    else:
+        status = "successful"
+
+    print(f"Research status: {status}")
+    print(f"Unique results: {len(report['results'])}")
+
+    return {
+    "search_results": report["results"],
+    "hospital_successful_searches": successful,
+    "hospital_failed_searches": failed,
+    "research_status": status
+}
 
 # STEP 2: Extractor Agent
+
 
 def extractor_node(state: WarangalEyeState):
     print("\n[Extractor] Extracting hospital information...")
@@ -57,15 +80,24 @@ def extractor_node(state: WarangalEyeState):
 
     all_doctor_results = []
 
+    doctor_successful_searches = 0
+    doctor_failed_searches = 0
+
     for hospital in hospitals:
 
         hospital_name = hospital.hospital_name.value
 
         print(f"\n[Doctor Research] Researching {hospital_name}...")
 
-        doctor_results = research_doctors_for_hospital(
-            hospital_name
+        doctor_report = research_doctors_for_hospital(
+            hospital_name,
+            return_report=True
         )
+
+        doctor_results = doctor_report["results"]
+
+        doctor_successful_searches += doctor_report["successful_searches"]
+        doctor_failed_searches += doctor_report["failed_searches"]
 
         all_doctor_results.extend(doctor_results)
 
@@ -81,9 +113,26 @@ def extractor_node(state: WarangalEyeState):
             f"{hospital_name}."
         )
 
+    # Combine hospital and doctor research statistics.
+    hospital_successful = state.get("hospital_successful_searches", 0)
+    hospital_failed = state.get("hospital_failed_searches", 0)
+
+    total_successful = hospital_successful + doctor_successful_searches
+    total_failed = hospital_failed + doctor_failed_searches
+
+    if total_successful == 0:
+        research_status = "failed"
+    elif total_failed > 0:
+        research_status = "partial"
+    else:
+        research_status = "successful"
+
+    print(f"\nOverall research status: {research_status}")
+
     return {
         "hospitals": hospitals,
-        "doctor_search_results": all_doctor_results
+        "doctor_search_results": all_doctor_results,
+        "research_status": research_status
     }
 
 
@@ -152,23 +201,38 @@ def change_detector_node(state: WarangalEyeState):
     return {"changes": changes}
 
 
+
 # STEP 5: Database Agent
-# STEP 5: Database Agent
+
 def database_node(state: WarangalEyeState):
     print("\n[Database] Saving hospital records...")
 
     initialize_database()
 
     fresh_hospital_names = []
+    save_results = []
 
     for hospital in state["valid_hospitals"]:
-        save_hospital(hospital)
 
-        fresh_hospital_names.append(
-            hospital.hospital_name.value.strip().lower()
-        )
+        result = save_hospital(hospital)
+        save_results.append(result)
 
-    # Retrieve all hospital records after saving today's updates
+        hospital_name = hospital.hospital_name.value.strip().lower()
+        status = result["status"]
+
+        print(f"{hospital_name}: {status}")
+
+        # Only genuinely new or updated hospitals are fresh.
+        if status in ("NEW", "UPDATED"):
+            fresh_hospital_names.append(hospital_name)
+
+        if result["roster_verified"] is True:
+            print(f"  Official doctor roster verified: {hospital_name}")
+
+        elif result["roster_verified"] is False:
+            print(f"  WARNING: Official doctor roster not verified: {hospital_name}")
+
+    # Retrieve all saved hospital records.
     records = get_all_hospitals()
 
     saved_hospitals = [
@@ -176,11 +240,12 @@ def database_node(state: WarangalEyeState):
         for record in records
     ]
 
-    print(f"Newly updated hospitals: {len(fresh_hospital_names)}")
+    print(f"\nNew or updated hospitals: {len(fresh_hospital_names)}")
     print(f"Total saved hospitals: {len(saved_hospitals)}")
 
     return {
         "fresh_hospital_names": fresh_hospital_names,
+        "save_results": save_results,
         "saved_hospitals": saved_hospitals
     }
 
@@ -193,11 +258,7 @@ def writer_node(state: WarangalEyeState):
         state["saved_hospitals"],
         state["changes"],
         fresh_hospital_names=state["fresh_hospital_names"],
-        research_status=(
-            "successful"
-            if state["fresh_hospital_names"]
-            else "no_updates"
-        )
+        research_status=state.get("research_status", "failed")
     )
 
     with open(

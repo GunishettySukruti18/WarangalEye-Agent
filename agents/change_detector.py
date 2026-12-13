@@ -26,6 +26,7 @@ def normalize_data(data):
     return data
 
 
+
 def detect_hospital_changes(hospital):
     """Compare a hospital with its previously saved record."""
 
@@ -58,7 +59,6 @@ def detect_hospital_changes(hospital):
         "google_maps_link",
         "rating",
         "facilities",
-        "doctors"
     ]
 
     for field in fields_to_compare:
@@ -69,6 +69,18 @@ def detect_hospital_changes(hospital):
             changes.append(
                 f"{field.replace('_', ' ').title()} updated."
             )
+
+    # Compare doctors only when today's extraction found doctors.
+    current_doctors = current_data.get("doctors", [])
+
+    if current_doctors:
+        old_doctors = normalize_data(
+            previous_record.get("doctors", [])
+        )
+        new_doctors = normalize_data(current_doctors)
+
+        if old_doctors != new_doctors:
+            changes.append("Doctors updated.")
 
     status = "UPDATED" if changes else "NO CHANGE"
 

@@ -17,14 +17,19 @@ def get_search_client():
     return TavilyClient(api_key=TAVILY_API_KEY)
 
 
-def search_web(query: str, max_results: int = 5):
+def search_web(
+    query: str,
+    max_results: int = 5,
+    raise_errors: bool = False
+):
     """
     Search the web and return results with source URLs.
     """
 
-    client = get_search_client()
 
     try:
+        client = get_search_client()
+
         response = client.search(
             query=query,
             max_results=max_results,
@@ -45,31 +50,56 @@ def search_web(query: str, max_results: int = 5):
 
     except Exception as error:
         print(f"Web search failed: {error}")
+
+        if raise_errors:
+            raise
+
         return []
 
 
+
 def search_eye_hospitals():
-    """Search specifically for eye hospitals in Warangal."""
+    """Search for eye hospitals and report search failures."""
 
     queries = [
         "Eye hospitals in Warangal Telangana India",
         "Ophthalmologists and eye doctors in Warangal Telangana",
-        "Eye hospital services and facilities in Warangal"
+        "Eye hospital services and facilities in Warangal",
+        "Apollo Reach NSR Hospital Warangal ophthalmology eye department"
     ]
 
     all_results = []
+    successful_searches = 0
+    failed_searches = 0
 
     for query in queries:
         print(f"\nSearching: {query}")
 
-        results = search_web(query, max_results=5)
+        try:
+            results = search_web(
+                query,
+                max_results=5,
+                raise_errors=True
+            )
 
-        all_results.extend(results)
+            successful_searches += 1
+            all_results.extend(results)
 
-    # Remove duplicate results using their URLs
+        except Exception as error:
+            failed_searches += 1
+            print(f"Search failed for query: {error}")
+
+    # Remove duplicate URLs.
     unique_results = {}
-    for result in all_results:
-        if result["url"]:
-            unique_results[result["url"]] = result
 
-    return list(unique_results.values())
+    for result in all_results:
+        url = result.get("url", "").strip()
+
+        if url:
+            unique_results[url] = result
+
+    return {
+        "results": list(unique_results.values()),
+        "successful_searches": successful_searches,
+        "failed_searches": failed_searches
+    }

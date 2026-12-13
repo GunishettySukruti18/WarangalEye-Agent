@@ -41,4 +41,7 @@ class Doctor(BaseModel):
 
     consultation_timings: Evidence = Field(default_factory=Evidence)
 
+    # Evidence confirming the doctor's association with a hospital.
+    hospital_association: Evidence = Field(default_factory=Evidence)
+
     source_urls: list[str] = Field(default_factory=list)

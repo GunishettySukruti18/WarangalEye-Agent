@@ -1,10 +1,11 @@
+
 from types import SimpleNamespace
 
 import pytest
 from google.genai.errors import ServerError
 from tenacity import wait_none
 
-from test_gemini import generate_connection_test_response
+from agents.extractor import generate_hospital_response
 
 
 class FakeModels:
@@ -14,8 +15,13 @@ class FakeModels:
 
     def generate_content(self, **kwargs):
         self.calls += 1
+
         if self.calls <= self.failures:
-            raise ServerError(503, {"error": {"message": "Unavailable"}})
+            raise ServerError(
+                503,
+                {"error": {"message": "Unavailable"}}
+            )
+
         return SimpleNamespace(text="SUCCESS")
 
 
@@ -35,11 +41,12 @@ class FailingModels:
 
 def test_connection_test_retries_503_and_recovers():
     client = FakeClient(failures=2)
-    generate_without_delay = generate_connection_test_response.retry_with(
+
+    generate_without_delay = generate_hospital_response.retry_with(
         wait=wait_none()
     )
 
-    response = generate_without_delay(client)
+    response = generate_without_delay(client, "Test prompt")
 
     assert response.text == "SUCCESS"
     assert client.models.calls == 3
@@ -49,10 +56,12 @@ def test_connection_test_does_not_retry_other_errors():
     client = FakeClient(failures=0)
     failing_models = FailingModels()
     client.models = failing_models
-    generate_without_delay = generate_connection_test_response.retry_with(
+
+    generate_without_delay = generate_hospital_response.retry_with(
         wait=wait_none()
     )
 
     with pytest.raises(RuntimeError, match="bad request"):
-        generate_without_delay(client)
+        generate_without_delay(client, "Test prompt")
+
     assert failing_models.calls == 1

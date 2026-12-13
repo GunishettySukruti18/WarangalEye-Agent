@@ -1,4 +1,4 @@
-import json
+
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +7,7 @@ from tenacity import wait_none
 
 from agents.extractor import (
     extract_doctors_for_hospital,
-    generate_doctor_response
+    generate_doctor_response,
 )
 
 
@@ -20,8 +20,10 @@ class FakeModels:
 
     def generate_content(self, **kwargs):
         self.calls += 1
+
         if self.calls <= self.failures:
             raise self.error
+
         return self.response
 
 
@@ -30,55 +32,110 @@ class FakeClient:
         self.models = models
 
 
-def test_doctor_extraction_retries_503_and_recovers(monkeypatch):
-    response = SimpleNamespace(
-        text=json.dumps({
-            "doctors": [
-                {
-                    "name": "Dr. Example",
-                    "qualification": "MBBS",
-                    "specialization": "Ophthalmology",
-                    "experience": "10 years",
-                    "consultation_timings": "Weekdays"
-                }
-            ]
-        })
+def test_official_sharat_branch_page_extracts_verified_doctor():
+    doctors = extract_doctors_for_hospital(
+        "Sharat Maxivision",
+        [
+            {
+                "title": "Sharat Maxivision Eye Hospital, Warangal",
+                "url": (
+                    "https://www.maxivisioneyehospital.com/"
+                    "branches/warangal"
+                ),
+                "content": (
+                    "Sharat Maxivision Eye Hospital Warangal\n"
+                    "Dr. C Sharat Babu\n"
+                    "MBBS, MS (Ophthalmology)\n"
+                    "30+ Years"
+                ),
+            }
+        ],
     )
+
+    assert len(doctors) == 1
+    assert doctors[0].name.value == "Dr. C Sharat Babu"
+    assert (
+        doctors[0].qualification.value
+        == "MBBS, MS (Ophthalmology)"
+    )
+    assert (
+        doctors[0].hospital_association.value
+        == "Sharat Maxivision, Warangal"
+    )
+
+
+def test_doctor_response_retries_503_and_recovers():
+    response = SimpleNamespace(text="SUCCESS")
+
     models = FakeModels(
-        failures=1,
-        error=ServerError(503, {"error": {"message": "Unavailable"}}),
-        response=response
+        failures=2,
+        error=ServerError(
+            503,
+            {"error": {"message": "Unavailable"}},
+        ),
+        response=response,
     )
-    client = FakeClient(models)
+
     generate_without_delay = generate_doctor_response.retry_with(
         wait=wait_none()
     )
-    monkeypatch.setattr("agents.extractor.get_gemini_client", lambda: client)
-    monkeypatch.setattr(
-        "agents.extractor.generate_doctor_response",
-        generate_without_delay
+
+    result = generate_without_delay(
+        FakeClient(models),
+        "Test prompt",
     )
 
-    doctors = extract_doctors_for_hospital(
-        "Centre For Sight, Warangal",
-        [{"title": "Doctor listing", "url": "https://example.com", "content": "Doctor listing"}]
-    )
-
-    assert models.calls == 2
-    assert len(doctors) == 1
-    assert doctors[0].name.value == "Dr. Example"
+    assert result.text == "SUCCESS"
+    assert models.calls == 3
 
 
 def test_doctor_response_does_not_retry_other_errors():
     models = FakeModels(
         failures=1,
-        error=RuntimeError("bad request")
+        error=RuntimeError("bad request"),
     )
+
     generate_without_delay = generate_doctor_response.retry_with(
         wait=wait_none()
     )
 
     with pytest.raises(RuntimeError, match="bad request"):
-        generate_without_delay(FakeClient(models), "prompt")
+        generate_without_delay(
+            FakeClient(models),
+            "Test prompt",
+        )
 
     assert models.calls == 1
+
+
+
+def test_sharat_doctor_details_are_not_borrowed_from_another_doctor():
+    doctors = extract_doctors_for_hospital(
+        "Sharat Maxivision",
+        [
+            {
+                "title": "Sharat Maxivision Eye Hospital, Warangal",
+                "url": (
+                    "https://www.maxivisioneyehospital.com/"
+                    "branches/warangal"
+                ),
+                "content": (
+                    "Sharat Maxivision Eye Hospital Warangal\n"
+                    "Dr. C Sharat Babu\n"
+                    "Dr. Ch Annapoorna\n"
+                    "MBBS, DO, MS (Ophthalmology)\n"
+                    "30+ Years\n"
+                    "Sr. Refractive Surgeon"
+                ),
+            }
+        ],
+    )
+
+    sharat = next(
+        doctor for doctor in doctors
+        if doctor.name.value == "Dr. C Sharat Babu"
+    )
+
+    assert sharat.qualification.value == "Not available"
+    assert sharat.specialization.value == "Not available"
+    assert sharat.experience.value == "Not available"
