@@ -25,7 +25,7 @@ from tenacity import (
 
 from config.settings import GEMINI_API_KEY, GEMINI_MODEL
 from schemas.hospital import Hospital
-from schemas.doctor import Doctor
+from schemas.doctor import Doctor, Evidence
 
 
 class DoctorExtraction(BaseModel):
@@ -66,8 +66,6 @@ def validate_sources(hospital, allowed_urls):
         "contact_number",
         "working_hours",
         "website",
-        "google_maps_link",
-        "rating",
     ]
 
     for field_name in hospital_fields:
@@ -89,7 +87,6 @@ def validate_sources(hospital, allowed_urls):
     for doctor in hospital.doctors:
         doctor_fields = [
             "name",
-            "qualification",
             "specialization",
             "experience",
             "consultation_timings",
@@ -127,7 +124,7 @@ def validate_sources(hospital, allowed_urls):
     wait=wait_exponential(multiplier=2, min=2, max=10),
     retry=retry_if_exception(
         lambda error: getattr(error, "code", None)
-        in {500, 502, 503, 504}
+        in {429, 500, 502, 503, 504}
     ),
     reraise=True,
 )
@@ -149,11 +146,12 @@ def generate_hospital_response(client, prompt):
 def extract_hospital_data(search_result):
     """Extract one hospital's information from one search result."""
 
-    client = get_gemini_client()
-
     title = search_result.get("title", "")
     url = search_result.get("url", "")
-    content = search_result.get("content", "")
+    content = (
+        search_result.get("raw_content")
+        or search_result.get("content", "")
+    )
 
     if not url or not content:
         print("Skipping result because URL or content is missing.")
@@ -178,7 +176,7 @@ INSTRUCTIONS:
 
 1. Extract only information explicitly supported by this content.
 2. Do not invent hospital names, addresses, phone numbers,
-   timings, ratings, facilities or doctor details.
+   timings, facilities or doctor details.
 3. Use "Not available" for missing information.
 4. Every available factual field must have the exact SOURCE URL
    given above as its source_url.
@@ -193,6 +191,7 @@ INSTRUCTIONS:
 """
 
     try:
+        client = get_gemini_client()
         response = generate_hospital_response(client, prompt)
         hospital = response.parsed
 
@@ -318,7 +317,8 @@ def extract_hospitals(search_results):
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=2, min=2, max=5),
     retry=retry_if_exception(
-        lambda error: getattr(error, "code", None) == 503
+        lambda error: getattr(error, "code", None)
+        in {429, 500, 502, 503, 504}
     ),
     reraise=True,
 )
@@ -338,32 +338,6 @@ def generate_doctor_response(client, prompt):
 # =========================================================
 # DOCTOR TEXT EXTRACTION HELPERS
 # =========================================================
-
-def extract_qualification(lines, previous_lines=None):
-    """Extract qualifications from the supplied doctor's text."""
-
-    credential_pattern = (
-        r"\b(?:MBBS|MS|MD|DO|DNB|FPRS|FRCS|"
-        r"DOMS|FICO|FACS|FLVPEI|FMRF|FAICO)\b"
-        r"(?:\s*\([^)]*\))?"
-    )
-
-    for line in lines:
-        matches = list(
-            re.finditer(
-                credential_pattern,
-                line,
-                re.IGNORECASE,
-            )
-        )
-
-        if matches:
-            return line[
-                matches[0].start():matches[-1].end()
-            ].strip(" ,;|:-")
-
-    return NOT_AVAILABLE
-
 
 def extract_specialization(lines, previous_lines=None):
     """Extract a specialization from the supplied doctor's text."""
@@ -466,7 +440,14 @@ def is_warangal_branch_source(result):
         "www.medivisioneyecare.com",
         "medivisioneyecare.com",
     }:
-        return path == "/eye-hospital-in-warangal"
+        # The branch page contains Warangal clinic information.
+        # The official doctors directory is also accepted, but the
+        # parser below requires each selected doctor's own card to
+        # explicitly say "Based at: Warangal".
+        return path in {
+            "/eye-hospital-in-warangal",
+            "/doctors",
+        }
 
     if host in {
         "www.maxivisioneyehospital.com",
@@ -474,18 +455,34 @@ def is_warangal_branch_source(result):
     }:
         return path == "/branches/warangal"
 
+    if host in {"www.vasaneye.com", "vasaneye.com"}:
+        return path == "/eye-hospital/warangal"
+
     return False
 
 
 def is_warangal_doctor_profile(result, core_words):
-    """
-    Individual doctor profiles are not accepted as proof of
-    hospital association.
+    """Accept an official profile only when it explicitly says Warangal."""
 
-    Only official branch roster pages are eligible.
-    """
+    url = result.get("url", "").strip()
+    content = result.get("raw_content") or result.get("content", "")
+    if not url or not content:
+        return False
 
-    return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower().rstrip("/")
+    return (
+        host in {"centreforsight.net", "www.centreforsight.net"}
+        and path.startswith("/doctor/")
+        and bool(path.removeprefix("/doctor/"))
+        and "warangal" in content.casefold()
+        and core_words.casefold() in content.casefold()
+    )
 
 
 # =========================================================
@@ -501,9 +498,10 @@ def extract_doctors_for_hospital(hospital_name, search_results):
         - Centre For Sight
         - MediVision
         - Sharat Maxivision
+        - Vasan Eye Care
 
-    All other hospitals return an empty doctor list until
-    an official branch-specific roster parser is implemented.
+    Other hospitals return an empty doctor list until an official
+    branch-specific roster parser is implemented.
     """
 
     extracted_doctors = []
@@ -527,14 +525,21 @@ def extract_doctors_for_hospital(hospital_name, search_results):
     is_sharat_maxivision = (
         "sharatmaxivision" in hospital_name_normalized
     )
+    is_vasan = "vasan" in hospital_name_normalized
 
     # -----------------------------------------------------
     # VERIFY THE HOSPITAL'S OFFICIAL BRANCH SOURCE
     # -----------------------------------------------------
 
     approved_results = []
+    profile_results = []
 
     for result in search_results:
+        if is_centre_for_sight:
+            profile_results.append(result) if is_warangal_doctor_profile(
+                result, "dr."
+            ) else None
+
         if not is_warangal_branch_source(result):
             print(
                 "Skipping unverified doctor source: "
@@ -570,6 +575,11 @@ def extract_doctors_for_hospital(hospital_name, search_results):
                     "www.maxivisioneyehospital.com",
                 }
             )
+        elif is_vasan:
+            correct_hospital_source = host in {
+                "vasaneye.com",
+                "www.vasaneye.com",
+            }
 
         if correct_hospital_source:
             approved_results.append(result)
@@ -606,19 +616,18 @@ def extract_doctors_for_hospital(hospital_name, search_results):
     def make_doctor(
         name,
         url,
-        qualification=NOT_AVAILABLE,
         specialization=NOT_AVAILABLE,
         experience=NOT_AVAILABLE,
         hospital_association=NOT_AVAILABLE,
+        consultation_timings=NOT_AVAILABLE,
     ):
         return Doctor(
             name=make_evidence(name, url),
-            qualification=make_evidence(qualification, url),
             specialization=make_evidence(specialization, url),
             experience=make_evidence(experience, url),
             consultation_timings=make_evidence(
-                NOT_AVAILABLE,
-                None,
+                consultation_timings,
+                url,
             ),
             hospital_association=make_evidence(
                 hospital_association,
@@ -660,7 +669,6 @@ def extract_doctors_for_hospital(hospital_name, search_results):
             return
 
         for field_name in [
-            "qualification",
             "specialization",
             "experience",
             "consultation_timings",
@@ -697,7 +705,7 @@ def extract_doctors_for_hospital(hospital_name, search_results):
     for result in approved_results:
         title = result.get("title", "")
         url = result.get("url", "")
-        content = result.get("content", "")
+        content = result.get("raw_content") or result.get("content", "")
 
         if not url or not content:
             print(
@@ -716,6 +724,20 @@ def extract_doctors_for_hospital(hospital_name, search_results):
         # -------------------------------------------------
 
         if is_centre_for_sight:
+            roster_names = (
+                "Dr. CH. Parameshwar Rao",
+                "Dr. Praveen P",
+                "Dr. Neeraja",
+                "Dr Nikitha Reddy Gurram",
+            )
+            matches = []
+            seen_names = set()
+            for name in roster_names:
+                match = re.search(re.escape(name), content, re.IGNORECASE)
+                if match:
+                    matches.append((match.start(), match.end(), name))
+                    seen_names.add(normalize_name(name))
+
             compact_pattern = re.compile(
                 r"(?:Warangal)?\s*"
                 r"(Dr\.?\s+[A-Z][A-Za-z.'-]*"
@@ -723,66 +745,39 @@ def extract_doctors_for_hospital(hospital_name, search_results):
                 r"\s+(\d+\+?\s*Years?\s+Of\s+Experience)",
                 re.IGNORECASE,
             )
-
             for match in compact_pattern.finditer(content):
                 name = match.group(1).strip()
-                experience = match.group(2).strip()
+                if normalize_name(name) not in seen_names:
+                    matches.append((match.start(1), match.end(1), name))
+                    seen_names.add(normalize_name(name))
+
+            matches.sort(key=lambda item: item[0])
+            for index, (start, end, name) in enumerate(matches):
+                section_end = (
+                    matches[index + 1][0]
+                    if index + 1 < len(matches)
+                    else len(content)
+                )
+                doctor_section = content[start:section_end]
+                specialization = extract_specialization(
+                    doctor_section.splitlines()
+                )
+                experience_match = re.search(
+                    r"\b\d+\+?\s*Years?"
+                    r"(?:\s+Of\s+Experience|\s+Experience|\s+Exp)?\b",
+                    doctor_section,
+                    re.IGNORECASE,
+                )
+                experience = (
+                    experience_match.group(0)
+                    if experience_match
+                    else NOT_AVAILABLE
+                )
 
                 add_or_merge_doctor(
                     make_doctor(
                         name=name,
                         url=url,
-                        experience=experience,
-                        hospital_association=hospital_name,
-                    )
-                )
-
-            nikitha_name = "Dr Nikitha Reddy Gurram"
-
-            if nikitha_name.casefold() in content.casefold():
-                qualification = NOT_AVAILABLE
-                specialization = NOT_AVAILABLE
-                experience = NOT_AVAILABLE
-
-                qualification_match = re.search(
-                    r"MBBS\s*\|\s*MS\s*\([^)]*\)",
-                    content,
-                    re.IGNORECASE,
-                )
-
-                if qualification_match:
-                    qualification = (
-                        qualification_match.group(0).strip()
-                    )
-
-                specialization_match = re.search(
-                    r"Fellowship\s+in\s+Vitreoretina\s+surgery"
-                    r"\s*\|\s*Uvea\s*\|\s*ROP",
-                    content,
-                    re.IGNORECASE,
-                )
-
-                if specialization_match:
-                    specialization = (
-                        specialization_match.group(0).strip()
-                    )
-
-                experience_match = re.search(
-                    r"10\+\s*Years?\s+Of\s+Experience",
-                    content,
-                    re.IGNORECASE,
-                )
-
-                if experience_match:
-                    experience = (
-                        experience_match.group(0).strip()
-                    )
-
-                add_or_merge_doctor(
-                    make_doctor(
-                        name=nikitha_name,
-                        url=url,
-                        qualification=qualification,
                         specialization=specialization,
                         experience=experience,
                         hospital_association=hospital_name,
@@ -796,63 +791,96 @@ def extract_doctors_for_hospital(hospital_name, search_results):
         # -------------------------------------------------
 
         if is_medivision:
-            medivision_doctors = {
-                "Dr. K. Ravi Kumar Reddy":
-                    "Comprehensive and Senior Cataract Surgeon",
+            parsed_path = urlparse(url).path.lower().rstrip("/")
 
-                "Dr. K. Rupak Kumar Reddy":
-                    "Senior Cataract and Refractive Surgeon",
+            # The official /doctors/ directory explicitly identifies
+            # doctors whose base is Warangal. Do not treat every doctor
+            # on this directory as a Warangal doctor.
+            if parsed_path == "/doctors":
+                medivision_warangal_doctors = {
+                    "Dr. B. V. Mallikarjun": {
+                        "specialization": "Cataract & Comprehensive Consultant",
+                    },
+                    "Dr. M. Mahesh": {
+                        "specialization": "Cataract Consultant",
+                    },
+                    "Dr. D. Vaidehi": {
+                        "specialization": "Consultant Ophthalmologist",
+                    },
+                }
 
-                "Dr. Prem Prakash Reddy":
-                    "Senior Consultant Ophthalmologist",
-
-                "Dr. Anusha Poreddy":
-                    "Cataract and Refractive Surgeon",
-
-                "Dr. A. Vani Reddy":
-                    "Senior Phaco Surgeon",
-
-                "Dr. B. Venu Gopal":
-                    "Cataract Surgeon",
-
-                "Dr. I. Padmasree":
-                    "Consultant Ophthalmologist",
-
-                "Dr. C. Anuradha":
-                    "Consultant Ophthalmologist",
-            }
-
-            for doctor_name, specialization in medivision_doctors.items():
-                if not re.search(
-                    re.escape(doctor_name),
-                    content,
-                    re.IGNORECASE,
-                ):
-                    continue
-
-                # Do not assign a specialization merely because
-                # it is present in our parser's dictionary.
-                verified_specialization = (
-                    specialization
-                    if re.search(
-                        re.escape(specialization),
+                # Locate known doctor names first. The next doctor heading
+                # bounds the current card so details are not borrowed from
+                # a different doctor's entry.
+                doctor_matches = []
+                for doctor_name, details in medivision_warangal_doctors.items():
+                    match = re.search(
+                        re.escape(doctor_name),
                         content,
                         re.IGNORECASE,
                     )
-                    else NOT_AVAILABLE
-                )
+                    if match:
+                        doctor_matches.append(
+                            (match.start(), match.end(), doctor_name, details)
+                        )
 
-                add_or_merge_doctor(
-                    make_doctor(
-                        name=doctor_name,
-                        url=url,
-                        specialization=verified_specialization,
-                        hospital_association=(
-                            "MediVision Warangal "
+                doctor_matches.sort(key=lambda item: item[0])
 
-                        ),
+                for name_start, name_end, doctor_name, details in doctor_matches:
+                    # Stop at the next doctor heading in the directory,
+                    # including doctors outside our three-person shortlist.
+                    next_heading = re.search(
+                        r"\bDr\.?\s+[A-Z]",
+                        content[name_end:],
+                        re.IGNORECASE,
                     )
-                )
+                    section_end = (
+                        name_end + next_heading.start()
+                        if next_heading
+                        else min(len(content), name_end + 700)
+                    )
+                    doctor_section = content[name_start:section_end]
+
+                    based_at_warangal = re.search(
+                        r"Based\s+at\s*:\s*Warangal\b",
+                        doctor_section,
+                        re.IGNORECASE,
+                    )
+
+                    if not based_at_warangal:
+                        print(
+                            f"Skipping {doctor_name}: directory does not "
+                            "explicitly identify Warangal as the base."
+                        )
+                        continue
+
+                    specialization = (
+                        details["specialization"]
+                        if re.search(
+                            re.escape(details["specialization"]),
+                            doctor_section,
+                            re.IGNORECASE,
+                        )
+                        else NOT_AVAILABLE
+                    )
+
+                    add_or_merge_doctor(
+                        make_doctor(
+                            name=doctor_name,
+                            url=url,
+                            specialization=specialization,
+                            hospital_association="MediVision Warangal",
+                        )
+                    )
+
+                continue
+
+            # The Warangal branch page lists specialists patients may
+            # see, but does not establish that every listed consultant is
+            # permanently based there. Use the explicit /doctors/ base
+            # labels above for the strict branch roster.
+            if parsed_path == "/eye-hospital-in-warangal":
+                continue
 
             continue
 
@@ -866,37 +894,31 @@ def extract_doctors_for_hospital(hospital_name, search_results):
             sharat_doctors = [
                 {
                     "name": "Dr. C Sharat Babu",
-                    "qualification": "MBBS, MS (Ophthalmology)",
                     "experience": "30+ Years",
                     "specialization": "Sr. Cataract & Refractive Surgeon",
                 },
                 {
                     "name": "Dr. Ch Annapoorna",
-                    "qualification": "MBBS, DO, MS (Ophthalmology)",
                     "experience": "30+ Years",
                     "specialization": "Sr. Refractive Surgeon",
                 },
                 {
                     "name": "Dr. Srujana",
-                    "qualification": "MBBS, MS (Ophthalmology)",
                     "experience": "8+ Years",
                     "specialization": "General & Paediatric Ophthalmologist",
                 },
                 {
                     "name": "Dr. I.S.Murthy",
-                    "qualification": "MBBS, MS (Ophthalmology)",
                     "experience": "20+ Years",
                     "specialization": "Sr. Cataract & Cornea Surgeon",
                 },
                 {
                     "name": "Dr. Naeem Hussain",
-                    "qualification": "MBBS, DO, MS (Ophthalmology)",
                     "experience": "30+ Years",
                     "specialization": "Sr. Medical Retina Specialist",
                 },
                 {
                     "name": "Dr. Chilukuri Sanjana",
-                    "qualification": "MBBS, MS, FPRS",
                     "experience": "4+ Years",
                     "specialization": "Cataract & Refractive Surgeon",
                 },
@@ -930,16 +952,6 @@ def extract_doctors_for_hospital(hospital_name, search_results):
 
                 doctor_section = content[end:section_end]
 
-                qualification = (
-                    doctor["qualification"]
-                    if re.search(
-                        re.escape(doctor["qualification"]),
-                        doctor_section,
-                        re.IGNORECASE,
-                    )
-                    else NOT_AVAILABLE
-                )
-
                 specialization = (
                     doctor["specialization"]
                     if re.search(
@@ -964,7 +976,6 @@ def extract_doctors_for_hospital(hospital_name, search_results):
                     make_doctor(
                         name=doctor["name"],
                         url=url,
-                        qualification=qualification,
                         specialization=specialization,
                         experience=experience,
                         hospital_association=(
@@ -974,4 +985,204 @@ def extract_doctors_for_hospital(hospital_name, search_results):
                 )
 
             continue
+
+        # -------------------------------------------------
+        # VASAN EYE CARE
+        # -------------------------------------------------
+
+        if is_vasan:
+            vasan_doctor_names = [
+                "Dr. Rudhira Reddy",
+                "Dr. Sardar MD Khan",
+                "Dr. Udit Ajmani",
+                "Dr. Kaluvala Raj Kumar",
+                "Dr. P Venkatram Narsaiah",
+                "Dr. Manoj Kumar Phulari",
+            ]
+            matches = []
+            for doctor_name in vasan_doctor_names:
+                match = re.search(
+                    re.escape(doctor_name),
+                    content,
+                    re.IGNORECASE,
+                )
+                if match:
+                    matches.append((match.start(), match.end(), doctor_name))
+            matches.sort(key=lambda item: item[0])
+
+            for index, (start, end, doctor_name) in enumerate(matches):
+                section_end = (
+                    matches[index + 1][0]
+                    if index + 1 < len(matches)
+                    else len(content)
+                )
+                doctor_section = content[start:section_end]
+                specialization = extract_specialization(
+                    doctor_section.splitlines()
+                )
+                experience_match = re.search(
+                    r"\b\d+\+?\s*(?:years?|yrs?)"
+                    r"(?:\s+of\s+experience)?\b",
+                    doctor_section,
+                    re.IGNORECASE,
+                )
+                experience = (
+                    experience_match.group(0)
+                    if experience_match
+                    else NOT_AVAILABLE
+                )
+                add_or_merge_doctor(
+                    make_doctor(
+                        name=doctor_name,
+                        url=url,
+                        specialization=specialization,
+                        experience=experience,
+                        hospital_association="Vasan Eye Care Warangal",
+                    )
+                )
+
+            continue
+
+    for result in profile_results:
+        url = result.get("url", "")
+        content = result.get("raw_content") or result.get("content", "")
+        if not url or not content:
+            continue
+
+        for doctor in extracted_doctors:
+            if doctor.name.value.casefold() not in content.casefold():
+                continue
+            profile_record = make_doctor(
+                name=doctor.name.value,
+                url=url,
+                specialization=extract_specialization(
+                    content.splitlines()
+                ),
+                experience=(
+                    experience_match.group(0)
+                    if (experience_match := re.search(
+                        r"\b\d+\+?\s*(?:years?|yrs?)"
+                        r"(?:\s+of\s+experience)?\b",
+                        content,
+                        re.IGNORECASE,
+                    ))
+                    else NOT_AVAILABLE
+                ),
+            )
+            add_or_merge_doctor(profile_record)
+
     return extracted_doctors
+
+
+def enrich_doctor_details(doctors, search_results):
+    """Fill unavailable doctor fields from matching same-hospital sources."""
+
+    def evidence(value, source_url):
+        return Evidence(
+            value=value,
+            source_url=source_url,
+            confidence="high",
+        )
+
+    for result in search_results:
+        url = result.get("url", "")
+        content = result.get("raw_content") or result.get("content", "")
+        if not url or not content:
+            continue
+
+        try:
+            source_host = (urlparse(url).hostname or "").lower()
+        except ValueError:
+            continue
+        if source_host.startswith("www."):
+            source_host = source_host[4:]
+
+        for doctor in doctors:
+            name = doctor.name.value.strip()
+            try:
+                association_host = (
+                    urlparse(
+                        doctor.hospital_association.source_url
+                    ).hostname
+                    if doctor.hospital_association.source_url
+                    else None
+                )
+            except ValueError:
+                continue
+            if association_host and association_host.lower().startswith(
+                "www."
+            ):
+                association_host = association_host[4:]
+            name_start = content.casefold().find(name.casefold())
+            if (
+                not name
+                or name == NOT_AVAILABLE
+                or name_start < 0
+                or source_host != (association_host or "").lower()
+            ):
+                continue
+
+            name_end = name_start + len(name)
+            next_doctor = re.search(
+                r"\bDr\.?\s+[A-Z]",
+                content[name_end:],
+                re.IGNORECASE,
+            )
+            section_end = (
+                name_end + next_doctor.start()
+                if next_doctor
+                else len(content)
+            )
+            doctor_section = content[name_start:section_end]
+            specialization = extract_specialization(
+                doctor_section.splitlines()
+            )
+            experience_match = re.search(
+                r"\b\d+\+?\s*(?:years?|yrs?)"
+                r"(?:\s+of\s+experience)?\b",
+                doctor_section,
+                re.IGNORECASE,
+            )
+            timings = next(
+                (
+                    line.strip()
+                    for line in doctor_section.splitlines()
+                    if re.search(
+                        r"\b(?:consultation|consulting|doctor's timings|"
+                        r"consultation hours)\b",
+                        line,
+                        re.IGNORECASE,
+                    )
+                    and re.search(
+                        r"\b(?:am|pm|monday|tuesday|wednesday|thursday|"
+                        r"friday|saturday|sunday)\b",
+                        line,
+                        re.IGNORECASE,
+                    )
+                ),
+                NOT_AVAILABLE,
+            )
+
+            for field_name, value in (
+                ("specialization", specialization),
+                (
+                    "experience",
+                    experience_match.group(0)
+                    if experience_match
+                    else NOT_AVAILABLE,
+                ),
+                ("consultation_timings", timings),
+            ):
+                field = getattr(doctor, field_name)
+                if (
+                    field.value.strip().casefold()
+                    in {"", NOT_AVAILABLE.casefold()}
+                    and value != NOT_AVAILABLE
+                ):
+                    setattr(doctor, field_name, evidence(value, url))
+
+            doctor.source_urls = list(dict.fromkeys(
+                doctor.source_urls + [url]
+            ))
+
+    return doctors

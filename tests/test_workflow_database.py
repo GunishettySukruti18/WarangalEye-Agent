@@ -63,4 +63,11 @@ def test_database_node_handles_save_statuses(monkeypatch):
         item["status"] for item in result["save_results"]
     ] == ["NEW", "NO_CHANGE", "UPDATED"]
 
+    assert [
+        hospital.hospital_name.value
+        for hospital in result["digest_hospitals"]
+    ] == [
+        hospital.hospital_name.value
+        for hospital in hospitals
+    ]
     assert len(result["saved_hospitals"]) == 3

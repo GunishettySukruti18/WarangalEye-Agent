@@ -1,6 +1,10 @@
 
 name: WarangalEye Daily Automation
 
+concurrency:
+  group: warangaleye-daily-agent
+  cancel-in-progress: false
+
 on:
   schedule:
     # Runs every day at 10:00 AM IST (04:30 UTC)
@@ -8,22 +12,43 @@ on:
 
   # Allows manual execution from GitHub
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Research and render the digest without sending email"
+        required: true
+        type: boolean
+        default: true
+      authorize_production:
+        description: "Explicitly authorize real Gmail delivery for this manual run"
+        required: true
+        type: boolean
+        default: false
 
 jobs:
   run-warangaleye:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
 
       - name: Restore hospital database
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: database/warangaleye.db
-          key: warangaleye-db-${{ github.run_id }}
+          key: warangaleye-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             warangaleye-db-
+
+      - name: Restore email delivery ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: database/email_delivery_ledger.json
+          key: warangaleye-email-ledger-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            warangaleye-email-ledger-
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -40,9 +65,41 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
-          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
+          WARANGALEYE_DRY_RUN: ${{ inputs.dry_run }}
+          WARANGALEYE_AUTHORIZE_PRODUCTION: ${{ inputs.authorize_production }}
+          WARANGALEYE_ALLOW_PARTIAL_EMAIL: "false"
+          GMAIL_SENDER: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.authorize_production == true)) && secrets.GMAIL_SENDER || '' }}
+          GMAIL_APP_PASSWORD: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.authorize_production == true)) && secrets.GMAIL_APP_PASSWORD || '' }}
+          GMAIL_RECEIVER: ${{ (github.event_name == 'schedule' || (inputs.dry_run == false && inputs.authorize_production == true)) && secrets.GMAIL_RECEIVER || '' }}
         run: |
           python -m workflow.workflow
+
+      - name: Save email delivery ledger
+        if: always() && hashFiles('database/email_delivery_ledger.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: database/email_delivery_ledger.json
+          key: warangaleye-email-ledger-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Create integrity-checked database backup
+        if: success()
+        id: database_backup
+        run: |
+          python -m database.db --backup-source database/warangaleye.db --backup-destination artifacts/database/warangaleye-${{ github.run_id }}-${{ github.run_attempt }}.db
+
+      - name: Save verified database cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: database/warangaleye.db
+          key: warangaleye-db-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload verified database backup and checksum
+        if: success() && steps.database_backup.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: warangaleye-database-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/database/warangaleye-${{ github.run_id }}-${{ github.run_attempt }}.db*
+          if-no-files-found: error
+          retention-days: 30
 

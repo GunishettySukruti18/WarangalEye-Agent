@@ -8,21 +8,28 @@ from pydantic import BaseModel, Field, model_validator
 
 
 class Evidence(BaseModel):
-    """A data value with its supporting source."""
+    """A data value with its supporting source or provenance note."""
 
     value: str = "Not available"
 
     source_url: str | None = None
 
+    source_note: str | None = None
+
     confidence: Literal["high", "medium", "low"] = "low"
 
     @model_validator(mode="after")
     def check_source(self):
-        """Require a source URL for available factual values."""
+        """Require a source URL or provenance note for available values."""
 
-        if self.value != "Not available" and not self.source_url:
+        if (
+            self.value != "Not available"
+            and not self.source_url
+            and not self.source_note
+        ):
             raise ValueError(
-                "Available information must have a source URL."
+                "Available information must have a source URL "
+                "or provenance note."
             )
 
         return self
@@ -33,13 +40,11 @@ class Doctor(BaseModel):
 
     name: Evidence = Field(default_factory=Evidence)
 
-    qualification: Evidence = Field(default_factory=Evidence)
-
     specialization: Evidence = Field(default_factory=Evidence)
 
     experience: Evidence = Field(default_factory=Evidence)
 
-    consultation_timings: Evidence = Field(default_factory=Evidence)
+    consultation_timings: Evidence | None = Field(default_factory=Evidence)
 
     # Evidence confirming the doctor's association with a hospital.
     hospital_association: Evidence = Field(default_factory=Evidence)

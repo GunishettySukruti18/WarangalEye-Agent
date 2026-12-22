@@ -6,8 +6,12 @@ SQLite database management for WarangalEye Agent.
 import sqlite3
 import json
 import hashlib
+import argparse
+import os
+import tempfile
 
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import urlparse
 
 from config.settings import DATABASE_PATH
@@ -22,12 +26,14 @@ ROSTER_RULES = {
             "/eye-hospitals-in-india/warangal",
             "/eye-hospitals-india/warangal",
         },
+        "profile_paths": {"/doctor/"},
         "association": "Centre For Sight, Warangal",
     },
     "medivision warangal": {
         "host": "medivisioneyecare.com",
         "paths": {
             "/eye-hospital-in-warangal",
+            "/doctors",
         },
         "association": "MediVision Warangal",
     },
@@ -46,7 +52,49 @@ ROSTER_RULES = {
     },
     "association": "Centre For Sight, Warangal",
     },
+    "centre for sight at kakathiya eye hospital, warangal": {
+    "host": "centreforsight.net",
+    "paths": {
+        "/eye-hospitals-in-india/warangal",
+        "/eye-hospitals-india/warangal",
+    },
+    "profile_paths": {"/doctor/"},
+    "association": (
+        "Centre For Sight at Kakathiya Eye Hospital, Warangal"
+    ),
+    },
+    "vasan eye care hospital": {
+    "host": "vasaneye.com",
+    "paths": {"/eye-hospital/warangal"},
+    "association": "Vasan Eye Care Warangal",
+    },
 }
+
+def canonical_hospital_key(hospital_name: str) -> str:
+    """
+    Return a consistent identity for known Warangal hospital branches.
+    """
+
+    normalized_name = " ".join(
+        hospital_name.lower().replace(",", " ").split()
+    )
+
+    aliases = {
+        # Centre For Sight
+        "centre for sight": "centre for sight warangal",
+        "centre for sight warangal": "centre for sight warangal",
+        "centre for sight at kakathiya eye hospital":
+            "centre for sight warangal",
+        "centre for sight at kakathiya eye hospital warangal":
+            "centre for sight warangal",
+
+        # Dr Agarwals Eye Hospital
+        "dr agarwals eye hospital": "dr agarwals eye hospital warangal",
+        "dr agarwals eye hospital warangal":
+            "dr agarwals eye hospital warangal",
+    }
+
+    return aliases.get(normalized_name, normalized_name)
 
 
 def get_connection():
@@ -108,6 +156,30 @@ def is_official_branch_url(url, roster_rule):
         return False
 
 
+def is_official_doctor_profile_url(url, roster_rule):
+    """Check that a profile URL uses an explicitly allowed official path."""
+
+    try:
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "").lower()
+        path = parsed.path.lower()
+        allowed_hosts = {
+            roster_rule["host"],
+            "www." + roster_rule["host"],
+        }
+        return (
+            parsed.scheme in {"http", "https"}
+            and hostname in allowed_hosts
+            and any(
+                path.startswith(prefix)
+                and len(path) > len(prefix)
+                for prefix in roster_rule.get("profile_paths", set())
+            )
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 
 def get_verified_branch_doctors(hospital):
     """
@@ -121,13 +193,18 @@ def get_verified_branch_doctors(hospital):
     if not roster_rule:
         return None
 
-    def valid_evidence(evidence):
+    def valid_evidence(evidence, *, association=False):
         if evidence.value == "Not available":
             return True
 
-        return is_official_branch_url(
-            evidence.source_url,
-            roster_rule,
+        if association:
+            return is_official_branch_url(evidence.source_url, roster_rule)
+        return (
+            is_official_branch_url(evidence.source_url, roster_rule)
+            or is_official_doctor_profile_url(
+                evidence.source_url,
+                roster_rule,
+            )
         )
 
     verified_doctors = []
@@ -136,12 +213,15 @@ def get_verified_branch_doctors(hospital):
         association = doctor.hospital_association
 
         evidence_fields = [
-            doctor.name,
-            doctor.qualification,
-            doctor.specialization,
-            doctor.experience,
-            doctor.consultation_timings,
-            doctor.hospital_association,
+            field
+            for field in (
+                doctor.name,
+                doctor.specialization,
+                doctor.experience,
+                doctor.consultation_timings,
+                doctor.hospital_association,
+            )
+            if field is not None
         ]
 
         valid_doctor = (
@@ -149,12 +229,20 @@ def get_verified_branch_doctors(hospital):
             and association.value.strip().lower()
             == roster_rule["association"].lower()
             and bool(doctor.source_urls)
-            and all(
+            and any(
                 is_official_branch_url(url, roster_rule)
                 for url in doctor.source_urls
             )
             and all(
-                valid_evidence(field)
+                is_official_branch_url(url, roster_rule)
+                or is_official_doctor_profile_url(url, roster_rule)
+                for url in doctor.source_urls
+            )
+            and all(
+                valid_evidence(
+                    field,
+                    association=(field is association),
+                )
                 for field in evidence_fields
             )
         )
@@ -174,26 +262,36 @@ def get_verified_branch_doctors(hospital):
 def merge_general_doctors(old_doctors, new_doctors):
     """Preserve the existing merge behavior for other hospitals."""
 
+    def doctor_key(name):
+        return "".join(
+            character
+            for character in name.casefold()
+            if character.isalnum()
+        )
+
     doctors = {
-        doctor.name.value.strip().lower(): doctor
+        doctor_key(doctor.name.value.strip()): doctor
         for doctor in old_doctors
-        if doctor.name.value != "Not available"
+        if doctor_key(doctor.name.value.strip())
+        and doctor.name.value.strip().lower() != "not available"
     }
 
     for new_doctor in new_doctors:
 
-        doctor_key = new_doctor.name.value.strip().lower()
+        normalized_key = doctor_key(new_doctor.name.value.strip())
 
-        if new_doctor.name.value == "Not available":
+        if (
+            not normalized_key
+            or new_doctor.name.value.strip().lower() == "not available"
+        ):
             continue
 
-        if doctor_key in doctors:
+        if normalized_key in doctors:
 
-            old_doctor = doctors[doctor_key]
+            old_doctor = doctors[normalized_key]
 
             for field_name in [
                 "name",
-                "qualification",
                 "specialization",
                 "experience",
                 "consultation_timings",
@@ -202,7 +300,18 @@ def merge_general_doctors(old_doctors, new_doctors):
 
                 new_field = getattr(new_doctor, field_name)
 
-                if new_field.value == "Not available":
+                if new_field is None:
+                    setattr(
+                        new_doctor,
+                        field_name,
+                        getattr(old_doctor, field_name),
+                    )
+                    continue
+
+                if (
+                    not new_field.value.strip()
+                    or new_field.value.strip().lower() == "not available"
+                ):
                     setattr(
                         new_doctor,
                         field_name,
@@ -214,7 +323,7 @@ def merge_general_doctors(old_doctors, new_doctors):
                 + new_doctor.source_urls
             ))
 
-        doctors[doctor_key] = new_doctor
+        doctors[normalized_key] = new_doctor
 
     return list(doctors.values())
 
@@ -334,11 +443,20 @@ def save_hospital(hospital):
 
         current_time = datetime.now().astimezone().isoformat()
 
-        existing = connection.execute("""
-            SELECT id, hospital_data, content_hash
+        existing = None
+
+        rows = connection.execute("""
+            SELECT id, hospital_name, hospital_data, content_hash
             FROM hospitals
-            WHERE LOWER(TRIM(hospital_name)) = LOWER(TRIM(?))
-        """, (hospital_name,)).fetchone()
+            ORDER BY id
+            """).fetchall()
+
+        incoming_key = canonical_hospital_key(hospital_name)
+
+        for row in rows:
+            if canonical_hospital_key(row["hospital_name"]) == incoming_key:
+                existing = row
+                break
 
         # Check whether this hospital has a strict branch roster rule.
         is_roster_hospital = hospital_key in ROSTER_RULES
@@ -359,8 +477,6 @@ def save_hospital(hospital):
                 "contact_number",
                 "working_hours",
                 "website",
-                "google_maps_link",
-                "rating",
             ]
 
             for field_name in hospital_fields:
@@ -368,18 +484,23 @@ def save_hospital(hospital):
                 new_field = getattr(hospital, field_name)
                 old_field = getattr(old_hospital, field_name)
 
-                if new_field.value == "Not available":
+                if (
+                    not new_field.value.strip()
+                    or new_field.value.strip().lower() == "not available"
+                ):
                     setattr(hospital, field_name, old_field)
 
             # Merge facilities without duplicating them.
             facilities = {
                 item.value.strip().lower(): item
                 for item in old_hospital.facilities
+                if item.value.strip()
+                and item.value.strip().lower() != "not available"
             }
 
             for item in hospital.facilities:
 
-                if item.value != "Not available":
+                if item.value.strip() and item.value.strip().lower() != "not available":
                     facilities[item.value.strip().lower()] = item
 
             hospital.facilities = list(facilities.values())
@@ -393,7 +514,10 @@ def save_hospital(hospital):
 
                 if roster_verified:
 
-                    hospital.doctors = verified_doctors
+                    hospital.doctors = merge_general_doctors(
+                        old_hospital.doctors,
+                        verified_doctors,
+                    )
 
                     print(
                         f"Verified branch roster updated: "
@@ -561,6 +685,12 @@ def save_hospital(hospital):
                 "hospital_name": hospital_name,
             }
 
+    except sqlite3.Error as error:
+        connection.rollback()
+        raise RuntimeError(
+            f"Database transaction failed: {type(error).__name__}"
+        ) from error
+
     finally:
         connection.close()
 
@@ -591,3 +721,120 @@ def get_all_hospitals():
 
     finally:
         connection.close()
+
+
+def _integrity_check(database_path: Path) -> None:
+    """Raise when a database fails SQLite's full integrity check."""
+
+    connection = sqlite3.connect(database_path)
+    try:
+        rows = connection.execute("PRAGMA integrity_check").fetchall()
+        if rows != [("ok",)]:
+            raise RuntimeError(
+                f"SQLite integrity check failed for {database_path.name}."
+            )
+    finally:
+        connection.close()
+
+
+def create_verified_backup(
+    source_path: str | Path,
+    backup_path: str | Path,
+) -> dict[str, str]:
+    """Create and verify a SQLite backup without replacing existing files."""
+
+    source = Path(source_path).resolve()
+    destination = Path(backup_path).resolve()
+    checksum_path = Path(str(destination) + ".sha256.json")
+
+    if not source.is_file():
+        raise FileNotFoundError(f"SQLite source does not exist: {source}")
+    if destination.exists() or checksum_path.exists():
+        raise FileExistsError(
+            "Refusing to overwrite an existing backup or checksum."
+        )
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_database = None
+    temporary_checksum = None
+
+    try:
+        _integrity_check(source)
+
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as temporary:
+            temporary_database = Path(temporary.name)
+
+        source_connection = sqlite3.connect(
+            f"{source.as_uri()}?mode=ro",
+            uri=True,
+        )
+        backup_connection = sqlite3.connect(temporary_database)
+        try:
+            source_connection.backup(backup_connection)
+            backup_connection.commit()
+        finally:
+            backup_connection.close()
+            source_connection.close()
+
+        _integrity_check(temporary_database)
+        checksum = hashlib.sha256(
+            temporary_database.read_bytes()
+        ).hexdigest()
+
+        metadata = {
+            "file": destination.name,
+            "sha256": checksum,
+            "verified_at": datetime.now().astimezone().isoformat(),
+        }
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{checksum_path.name}.",
+            suffix=".tmp",
+            dir=destination.parent,
+            delete=False,
+        ) as temporary:
+            temporary_checksum = Path(temporary.name)
+            json.dump(metadata, temporary, ensure_ascii=False, indent=2)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+
+        # Hard-linking publishes each completed file without replacing an
+        # existing artifact, including in the unlikely event of a name race.
+        os.link(temporary_database, destination)
+        os.link(temporary_checksum, checksum_path)
+
+        return metadata
+    finally:
+        for temporary_path in (temporary_database, temporary_checksum):
+            if temporary_path and temporary_path.exists():
+                temporary_path.unlink()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Create an independently verified SQLite backup."
+    )
+    parser.add_argument("--backup-source", required=True)
+    parser.add_argument("--backup-destination", required=True)
+    arguments = parser.parse_args()
+
+    metadata = create_verified_backup(
+        arguments.backup_source,
+        arguments.backup_destination,
+    )
+    print(
+        f"Verified SQLite backup created: {metadata['file']} "
+        f"(SHA-256 {metadata['sha256']})"
+    )
+
+
+if __name__ == "__main__":
+    main()

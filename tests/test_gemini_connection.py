@@ -1,4 +1,5 @@
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -6,6 +7,7 @@ from google.genai.errors import ServerError
 from tenacity import wait_none
 
 from agents.extractor import generate_hospital_response
+import config.settings as settings
 
 
 class FakeModels:
@@ -65,3 +67,11 @@ def test_connection_test_does_not_retry_other_errors():
         generate_without_delay(client, "Test prompt")
 
     assert failing_models.calls == 1
+
+
+def test_empty_gemini_model_uses_configured_default(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "")
+
+    reloaded_settings = importlib.reload(settings)
+
+    assert reloaded_settings.GEMINI_MODEL == "gemini-3.5-flash-lite"

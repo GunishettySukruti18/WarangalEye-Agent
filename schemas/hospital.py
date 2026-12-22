@@ -3,7 +3,7 @@
 Hospital data schema for WarangalEye Agent.
 """
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field
 
 from schemas.doctor import Doctor, Evidence
 
@@ -21,11 +21,7 @@ class Hospital(BaseModel):
 
     website: Evidence = Field(default_factory=Evidence)
 
-    google_maps_link: Evidence = Field(default_factory=Evidence)
-
     facilities: list[Evidence] = Field(default_factory=list)
-
-    rating: Evidence = Field(default_factory=Evidence)
 
     doctors: list[Doctor] = Field(default_factory=list)
 

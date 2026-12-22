@@ -22,6 +22,10 @@ APPROVED_DOCTOR_BRANCH_URLS = {
         "https://www.centreforsight.net/eye-hospitals-in-india/warangal",
         "https://www.centreforsight.net/eye-hospitals-india/warangal",
     },
+    "centre for sight at kakathiya eye hospital warangal": {
+        "https://www.centreforsight.net/eye-hospitals-in-india/warangal",
+        "https://www.centreforsight.net/eye-hospitals-india/warangal",
+    },
     "medivision": {
         "https://www.medivisioneyecare.com/eye-hospital-in-warangal",
     },
@@ -31,12 +35,43 @@ APPROVED_DOCTOR_BRANCH_URLS = {
     "medivision eye care warangal": {
         "https://www.medivisioneyecare.com/eye-hospital-in-warangal",
     },
+    "medivision warangal": {
+        "https://www.medivisioneyecare.com/eye-hospital-in-warangal",
+    },
     "sharat maxivision": {
         "https://www.maxivisioneyehospital.com/branches/warangal",
     },
     "sharat maxivision warangal": {
         "https://www.maxivisioneyehospital.com/branches/warangal",
     },
+    "sharat maxivision super speciality eye hospitals": {
+        "https://www.maxivisioneyehospital.com/branches/warangal",
+    },
+    "vasan eye care hospital": {
+        "https://vasaneye.com/eye-hospital/warangal",
+    },
+}
+
+TRUSTED_DOCTOR_SOURCE_DOMAINS = {
+    "lybrate.com",
+    "practo.com",
+    "apollo247.com",
+}
+
+APPROVED_BRANCH_ASSOCIATIONS = {
+    "centre for sight": "Centre For Sight, Warangal",
+    "centre for sight warangal": "Centre For Sight, Warangal",
+    "centre for sight at kakathiya eye hospital warangal":
+        "Centre For Sight at Kakathiya Eye Hospital, Warangal",
+    "medivision": "MediVision Warangal",
+    "medivision warangal": "MediVision Warangal",
+    "medivision eye care": "MediVision Warangal",
+    "medivision eye care warangal": "MediVision Warangal",
+    "sharat maxivision": "Sharat Maxivision, Warangal",
+    "sharat maxivision warangal": "Sharat Maxivision, Warangal",
+    "sharat maxivision super speciality eye hospitals":
+        "Sharat Maxivision, Warangal",
+    "vasan eye care hospital": "Vasan Eye Care Warangal",
 }
 
 
@@ -49,9 +84,12 @@ def _normalize_url(url: str | None) -> str | None:
         parts = urlsplit(url.strip())
         if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
             return None
+        netloc = parts.netloc.lower()
+        if netloc.startswith("www."):
+            netloc = netloc[4:]
         path = parts.path.rstrip("/")
         return urlunsplit(
-            (parts.scheme.lower(), parts.netloc.lower(), path, "", "")
+            (parts.scheme.lower(), netloc, path, "", "")
         )
     except ValueError:
         return None
@@ -64,9 +102,55 @@ def _normalize_name(value: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
 
 
+def normalize_phone_number(value: str | None) -> str:
+    """Return a normalized Indian/local phone value, or an empty string."""
+
+    if not isinstance(value, str):
+        return ""
+
+    digits = re.sub(r"\D", "", value)
+    if digits.startswith("91") and len(digits) == 12:
+        digits = digits[2:]
+
+    if len(digits) not in {10, 11}:
+        return ""
+    if len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    if len(digits) != 10 or digits[0] not in "6789":
+        return ""
+
+    return digits
+
+
+def is_valid_phone(value: str | None) -> bool:
+    return bool(normalize_phone_number(value))
+
+
+def is_valid_http_url(value: str | None) -> bool:
+    return _normalize_url(value) is not None
+
+
+def is_valid_consultation_timing(value: str | None) -> bool:
+    """Reject empty, implausible, and non-timing text."""
+
+    if not isinstance(value, str):
+        return False
+
+    text = value.strip().lower()
+    if not text or text == "not available":
+        return False
+
+    return bool(re.search(
+        r"\b(?:am|pm|morning|afternoon|evening|monday|tuesday|"
+        r"wednesday|thursday|friday|saturday|sunday)\b",
+        text,
+    ))
+
+
 def _association_matches_hospital(
     association: str,
     hospital_name: str,
+    association_source_url: str | None = None,
 ) -> bool:
     """Require the association to identify the same hospital and Warangal."""
     association_norm = _normalize_name(association)
@@ -74,6 +158,9 @@ def _association_matches_hospital(
 
     if not association_norm or not hospital_norm:
         return False
+    expected_association = APPROVED_BRANCH_ASSOCIATIONS.get(hospital_norm)
+    if expected_association:
+        return association_norm == _normalize_name(expected_association)
 
     # The association must include the hospital's meaningful brand tokens.
     generic = {
@@ -88,7 +175,12 @@ def _association_matches_hospital(
 
     # These approved roster URLs all refer to Warangal. Require the association
     # text itself to identify Warangal, not merely the hospital brand.
-    return "warangal" in association_norm.split()
+    if "warangal" in association_norm.split():
+        return True
+    if association_norm != hospital_norm or not association_source_url:
+        return False
+    source = _normalize_url(association_source_url)
+    return bool(source and "warangal" in urlsplit(source).path.casefold())
 
 
 def _approved_branch_urls(hospital_name: str) -> set[str]:
@@ -101,6 +193,42 @@ def _approved_branch_urls(hospital_name: str) -> set[str]:
         for url in urls
         if (normalized := _normalize_url(url)) is not None
     }
+
+
+def _approved_doctor_profile_urls(
+    hospital_name: str,
+    doctor_urls: set[str],
+) -> set[str]:
+    """Allow only CFS profile pages linked to the known Warangal roster."""
+    if _normalize_name(hospital_name) not in {
+        "centre for sight",
+        "centre for sight warangal",
+        "centre for sight at kakathiya eye hospital warangal",
+    }:
+        return set()
+    return {
+        url
+        for url in doctor_urls
+        if (
+            (parts := urlsplit(url)).hostname in {
+                "centreforsight.net",
+                "www.centreforsight.net",
+            }
+            and parts.path.lower().startswith("/doctor/")
+            and len(parts.path) > len("/doctor/")
+        )
+    }
+
+
+def _is_trusted_doctor_source(url: str | None) -> bool:
+    normalized = _normalize_url(url)
+    if not normalized:
+        return False
+    host = (urlsplit(normalized).hostname or "").lower()
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in TRUSTED_DOCTOR_SOURCE_DOMAINS
+    )
 
 
 def validate_hospital(
@@ -133,8 +261,6 @@ def validate_hospital(
         hospital.contact_number,
         hospital.working_hours,
         hospital.website,
-        hospital.google_maps_link,
-        hospital.rating,
         *hospital.facilities,
     ]
 
@@ -150,29 +276,51 @@ def validate_hospital(
         elif source not in approved_hospital_urls:
             errors.append(f"Unapproved hospital source URL: {field.source_url}")
 
+    if (
+        hospital.contact_number.value != "Not available"
+        and not is_valid_phone(hospital.contact_number.value)
+    ):
+        errors.append(
+            f"Invalid hospital phone number: {hospital.contact_number.value}"
+        )
+
+    for field_name in ("website",):
+        field = getattr(hospital, field_name)
+        if field.value != "Not available" and not is_valid_http_url(field.value):
+            errors.append(f"Invalid {field_name.replace('_', ' ')} URL: {field.value}")
+
     official_branch_urls = _approved_branch_urls(hospital_name)
-    approved_doctor_sources = researched_doctor_urls.intersection(
+    approved_doctor_branches = researched_doctor_urls.intersection(
         official_branch_urls
     )
-
-    if hospital.doctors and not official_branch_urls:
-        errors.append(
-            f"No approved official Warangal branch source is configured for: {hospital_name}"
-        )
-
-    if hospital.doctors and not approved_doctor_sources:
-        errors.append(
-            f"No approved official branch page was present in doctor research results for: {hospital_name}"
-        )
+    approved_doctor_profiles = _approved_doctor_profile_urls(
+        hospital_name,
+        researched_doctor_urls,
+    )
+    trusted_doctor_sources = {
+        url
+        for url in researched_doctor_urls
+        if _is_trusted_doctor_source(url)
+    }
+    if official_branch_urls:
+        trusted_doctor_sources = set()
+    approved_doctor_sources = (
+        approved_doctor_branches
+        | approved_doctor_profiles
+        | trusted_doctor_sources
+    )
 
     for doctor in hospital.doctors:
         doctor_fields = [
-            doctor.name,
-            doctor.qualification,
-            doctor.specialization,
-            doctor.experience,
-            doctor.consultation_timings,
-            doctor.hospital_association,
+            field
+            for field in (
+                doctor.name,
+                doctor.specialization,
+                doctor.experience,
+                doctor.consultation_timings,
+                doctor.hospital_association,
+            )
+            if field is not None
         ]
 
         for field in doctor_fields:
@@ -180,18 +328,62 @@ def validate_hospital(
                 continue
 
             source = _normalize_url(field.source_url)
+            allowed_sources = (
+                (
+                    approved_doctor_branches
+                    if official_branch_urls
+                    else trusted_doctor_sources
+                )
+                if field is doctor.hospital_association
+                else (
+                    approved_doctor_sources
+                    if official_branch_urls
+                    else trusted_doctor_sources
+                )
+            )
             if not source:
                 errors.append(
                     f"Missing or invalid source URL for doctor information: {field.value}"
                 )
-            elif source not in approved_doctor_sources:
+            elif source not in allowed_sources:
                 errors.append(
                     f"Unapproved official branch source for doctor information: {field.source_url}"
                 )
 
+        if doctor.consultation_timings is not None:
+            timings = doctor.consultation_timings.value
+            if (
+                timings != "Not available"
+                and not is_valid_consultation_timing(timings)
+            ):
+                errors.append(
+                    f"Invalid consultation timings for {doctor.name.value}: {timings}"
+                )
+
+        has_branch_evidence = any(
+            _normalize_url(url) in approved_doctor_branches
+            for url in doctor.source_urls
+        )
+        has_reliable_listing_evidence = (
+            not official_branch_urls
+            and any(
+                _normalize_url(url) in trusted_doctor_sources
+                for url in doctor.source_urls
+            )
+        )
+        if not has_branch_evidence and not has_reliable_listing_evidence:
+            errors.append(
+                f"Doctor has no approved association evidence: {doctor.name.value}"
+            )
+
         for url in doctor.source_urls:
             source = _normalize_url(url)
-            if not source or source not in approved_doctor_sources:
+            allowed_sources = (
+                approved_doctor_sources
+                if official_branch_urls
+                else trusted_doctor_sources
+            )
+            if not source or source not in allowed_sources:
                 errors.append(f"Unapproved doctor source: {url}")
 
         association = doctor.hospital_association.value
@@ -199,7 +391,11 @@ def validate_hospital(
             errors.append(
                 f"Doctor association is not confirmed for: {doctor.name.value}"
             )
-        elif not _association_matches_hospital(association, hospital_name):
+        elif not _association_matches_hospital(
+            association,
+            hospital_name,
+            doctor.hospital_association.source_url,
+        ):
             errors.append(
                 f"Doctor association does not match the Warangal branch of "
                 f"{hospital_name}: {association}"

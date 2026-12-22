@@ -6,6 +6,58 @@ Uses Tavily to search for eye hospitals and doctors.
 
 from tavily import TavilyClient
 from config.settings import TAVILY_API_KEY
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+
+def normalize_search_url(url: str) -> str:
+    """Normalize a result URL for stable deduplication."""
+
+    if not isinstance(url, str):
+        return ""
+
+    try:
+        parts = urlsplit(url.strip())
+        if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+            return ""
+
+        host = parts.netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+
+        tracked_parameters = {
+            "utm_source", "utm_medium", "utm_campaign", "utm_term",
+            "utm_content", "fbclid", "gclid",
+        }
+        query = urlencode([
+            (key, value)
+            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            if key.lower() not in tracked_parameters
+        ])
+        path = parts.path.rstrip("/") or "/"
+
+        return urlunsplit((parts.scheme.lower(), host, path, query, ""))
+    except (TypeError, ValueError):
+        return ""
+
+
+def normalize_and_deduplicate_results(results):
+    """Normalize and deduplicate search results by destination URL."""
+
+    unique_results = {}
+    for result in results or []:
+        if not isinstance(result, dict):
+            continue
+
+        normalized_url = normalize_search_url(result.get("url", ""))
+        if not normalized_url:
+            continue
+
+        if normalized_url not in unique_results:
+            normalized = dict(result)
+            normalized["url"] = normalized_url
+            unique_results[normalized_url] = normalized
+
+    return list(unique_results.values())
 
 
 def get_search_client():
@@ -20,7 +72,8 @@ def get_search_client():
 def search_web(
     query: str,
     max_results: int = 5,
-    raise_errors: bool = False
+    raise_errors: bool = False,
+    preferred_domains: list[str] | None = None,
 ):
     """
     Search the web and return results with source URLs.
@@ -30,11 +83,16 @@ def search_web(
     try:
         client = get_search_client()
 
-        response = client.search(
-            query=query,
-            max_results=max_results,
-            search_depth="advanced"
-        )
+        search_options = {
+            "query": query,
+            "max_results": max_results,
+            "search_depth": "advanced",
+            "include_raw_content": "text",
+        }
+        if preferred_domains:
+            search_options["include_domains"] = preferred_domains
+            search_options["include_domains_mode"] = "prefer"
+        response = client.search(**search_options)
 
         results = []
 
@@ -43,6 +101,7 @@ def search_web(
                 "title": item.get("title", "Not available"),
                 "url": item.get("url", ""),
                 "content": item.get("content", ""),
+                "raw_content": item.get("raw_content", ""),
                 "score": item.get("score", 0)
             })
 
@@ -63,9 +122,9 @@ def search_eye_hospitals():
 
     queries = [
         "Eye hospitals in Warangal Telangana India",
-        "Ophthalmologists and eye doctors in Warangal Telangana",
-        "Eye hospital services and facilities in Warangal",
-        "Apollo Reach NSR Hospital Warangal ophthalmology eye department"
+        "Official eye hospital branch Warangal Telangana",
+        "Ophthalmologist eye doctor official hospital Warangal",
+        "Apollo Reach NSR Hospital Warangal ophthalmology department"
     ]
 
     all_results = []
@@ -93,10 +152,12 @@ def search_eye_hospitals():
     unique_results = {}
 
     for result in all_results:
-        url = result.get("url", "").strip()
-
-        if url:
-            unique_results[url] = result
+        normalized_url = normalize_search_url(result.get("url", ""))
+        if normalized_url:
+            if normalized_url not in unique_results:
+                result = dict(result)
+                result["url"] = normalized_url
+                unique_results[normalized_url] = result
 
     return {
         "results": list(unique_results.values()),

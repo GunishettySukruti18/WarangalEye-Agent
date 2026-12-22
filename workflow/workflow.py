@@ -4,25 +4,36 @@ LangGraph workflow for WarangalEye Agent.
 Connects all agents into one automated workflow.
 """
 
+import os
 from typing import TypedDict
 from schemas.hospital import Hospital
 from langgraph.graph import StateGraph, END
 
 from agents.researcher import (
     research_eye_hospitals,
-    research_doctors_for_hospital
+    research_doctors_for_hospital,
+    research_missing_doctor_fields,
+    research_missing_hospital_fields,
 )
 
 from agents.extractor import (
     extract_hospitals,
-    extract_doctors_for_hospital
+    extract_hospital_data,
+    extract_doctors_for_hospital,
+    enrich_doctor_details,
 )
 from agents.validator import validate_hospital
 from agents.change_detector import detect_hospital_changes
 from agents.writer import generate_email_digest
 from agents.sender import send_email
 
-from database.db import initialize_database, save_hospital, get_all_hospitals
+from database import db
+from database.db import (
+    canonical_hospital_key,
+    initialize_database,
+    save_hospital,
+    get_all_hospitals,
+)
 
 
 # Shared state passed between workflow agents
@@ -36,11 +47,31 @@ class WarangalEyeState(TypedDict, total=False):
     validation_errors: list
     changes: list
     fresh_hospital_names: list
+    digest_hospitals: list
     save_results: list
     saved_hospitals: list
     html_content: str
     email_sent: bool
+    email_status: str
     research_status: str
+    email_enabled: bool
+    allow_partial_email: bool
+
+
+def email_delivery_enabled(
+    event_name: str,
+    dry_run: bool,
+    authorize_production: bool,
+) -> bool:
+    """Apply the workflow_dispatch safety policy; schedules are production."""
+
+    if event_name == "schedule":
+        return True
+    return (
+        event_name == "workflow_dispatch"
+        and not dry_run
+        and authorize_production
+    )
 
 
 # STEP 1: Research Agent
@@ -52,19 +83,22 @@ def research_node(state: WarangalEyeState):
 
     successful = report["successful_searches"]
     failed = report["failed_searches"]
+    results = report.get("results", [])
 
     if successful == 0:
         status = "failed"
     elif failed > 0:
         status = "partial"
+    elif not results:
+        status = "partial"
     else:
         status = "successful"
 
     print(f"Research status: {status}")
-    print(f"Unique results: {len(report['results'])}")
+    print(f"Unique results: {len(results)}")
 
     return {
-    "search_results": report["results"],
+    "search_results": results,
     "hospital_successful_searches": successful,
     "hospital_failed_searches": failed,
     "research_status": status
@@ -78,14 +112,91 @@ def extractor_node(state: WarangalEyeState):
 
     hospitals = extract_hospitals(state["search_results"])
 
+    hospital_search_results = list(state["search_results"])
     all_doctor_results = []
 
     doctor_successful_searches = 0
     doctor_failed_searches = 0
+    hospital_successful_searches = 0
+    hospital_failed_searches = 0
+    saved_records = (
+        get_all_hospitals()
+        if db.DATABASE_PATH.exists()
+        else []
+    )
 
     for hospital in hospitals:
 
         hospital_name = hospital.hospital_name.value
+        hospital_key = canonical_hospital_key(hospital_name)
+        saved_record = next(
+            (
+                record
+                for record in saved_records
+                if canonical_hospital_key(record["hospital_name"])
+                == hospital_key
+            ),
+            None,
+        )
+        known_hospital = (
+            Hospital.model_validate(saved_record["hospital_data"])
+            if saved_record
+            else None
+        )
+
+        hospital_report = research_missing_hospital_fields(
+            hospital,
+            known_hospital,
+        )
+        hospital_successful_searches += hospital_report[
+            "successful_searches"
+        ]
+        hospital_failed_searches += hospital_report["failed_searches"]
+
+        for result in hospital_report["results"]:
+            supplemental = extract_hospital_data(result)
+            if (
+                supplemental is None
+                or canonical_hospital_key(
+                    supplemental.hospital_name.value
+                ) != hospital_key
+            ):
+                continue
+
+            for field_name in (
+                "address",
+                "contact_number",
+                "working_hours",
+                "website",
+            ):
+                current = getattr(hospital, field_name)
+                candidate = getattr(supplemental, field_name)
+                if (
+                    current.value.strip().casefold()
+                    in {"", "not available"}
+                    and candidate.value.strip().casefold()
+                    not in {"", "not available"}
+                ):
+                    setattr(hospital, field_name, candidate)
+
+            facilities = {
+                item.value.strip().casefold(): item
+                for item in hospital.facilities
+                if item.value.strip()
+                and item.value.strip().casefold() != "not available"
+            }
+            for facility in supplemental.facilities:
+                if (
+                    facility.value.strip()
+                    and facility.value.strip().casefold()
+                    != "not available"
+                ):
+                    facilities[facility.value.strip().casefold()] = facility
+            hospital.facilities = list(facilities.values())
+            hospital.source_urls = sorted(set(
+                hospital.source_urls + supplemental.source_urls
+            ))
+            hospital_search_results.append(result)
 
         print(f"\n[Doctor Research] Researching {hospital_name}...")
 
@@ -106,16 +217,57 @@ def extractor_node(state: WarangalEyeState):
             doctor_results
         )
 
-        hospital.doctors = doctors
+        known_doctors = known_hospital.doctors if known_hospital else []
+        detail_targets = list(doctors)
+        current_doctor_names = {
+            doctor.name.value.strip().casefold()
+            for doctor in doctors
+        }
+        detail_targets.extend(
+            doctor
+            for doctor in known_doctors
+            if doctor.name.value.strip().casefold()
+            not in current_doctor_names
+        )
+        detail_report = research_missing_doctor_fields(
+            hospital_name,
+            detail_targets,
+            known_doctors,
+        )
+        doctor_successful_searches += detail_report[
+            "successful_searches"
+        ]
+        doctor_failed_searches += detail_report["failed_searches"]
+        doctor_results.extend(detail_report["results"])
+        doctors = enrich_doctor_details(
+            detail_targets,
+            detail_report["results"],
+        )
+        all_doctor_results.extend(detail_report["results"])
+
+        # Previously saved doctors are detail-search targets, not evidence
+        # that they still belong to today's branch roster.
+        hospital.doctors = [
+            doctor
+            for doctor in doctors
+            if doctor.name.value.strip().casefold()
+            in current_doctor_names
+        ]
 
         print(
-            f"Associated {len(doctors)} doctors with "
+            f"Associated {len(hospital.doctors)} doctors with "
             f"{hospital_name}."
         )
 
     # Combine hospital and doctor research statistics.
-    hospital_successful = state.get("hospital_successful_searches", 0)
-    hospital_failed = state.get("hospital_failed_searches", 0)
+    hospital_successful = (
+        state.get("hospital_successful_searches", 0)
+        + hospital_successful_searches
+    )
+    hospital_failed = (
+        state.get("hospital_failed_searches", 0)
+        + hospital_failed_searches
+    )
 
     total_successful = hospital_successful + doctor_successful_searches
     total_failed = hospital_failed + doctor_failed_searches
@@ -124,12 +276,15 @@ def extractor_node(state: WarangalEyeState):
         research_status = "failed"
     elif total_failed > 0:
         research_status = "partial"
+    elif not hospitals:
+        research_status = "partial"
     else:
         research_status = "successful"
 
     print(f"\nOverall research status: {research_status}")
 
     return {
+        "search_results": hospital_search_results,
         "hospitals": hospitals,
         "doctor_search_results": all_doctor_results,
         "research_status": research_status
@@ -178,9 +333,14 @@ def validator_node(state: WarangalEyeState):
     print(f"\nValid hospitals: {len(valid_hospitals)}")
     print(f"Validation errors: {len(validation_errors)}")
 
+    research_status = state.get("research_status", "failed")
+    if not valid_hospitals:
+        research_status = "failed"
+
     return {
         "valid_hospitals": valid_hospitals,
-        "validation_errors": validation_errors
+        "validation_errors": validation_errors,
+        "research_status": research_status,
     }
 
 
@@ -209,6 +369,12 @@ def database_node(state: WarangalEyeState):
 
     initialize_database()
 
+    # Keep the digest limited to today's validated evidence. save_hospital
+    # safely merges older values into these objects for database persistence.
+    digest_hospitals = [
+        hospital.model_copy(deep=True)
+        for hospital in state["valid_hospitals"]
+    ]
     fresh_hospital_names = []
     save_results = []
 
@@ -245,6 +411,7 @@ def database_node(state: WarangalEyeState):
 
     return {
         "fresh_hospital_names": fresh_hospital_names,
+        "digest_hospitals": digest_hospitals,
         "save_results": save_results,
         "saved_hospitals": saved_hospitals
     }
@@ -255,7 +422,7 @@ def writer_node(state: WarangalEyeState):
     print("\n[Writer] Generating HTML email digest...")
 
     html_content = generate_email_digest(
-        state["saved_hospitals"],
+        state["digest_hospitals"],
         state["changes"],
         fresh_hospital_names=state["fresh_hospital_names"],
         research_status=state.get("research_status", "failed")
@@ -274,11 +441,39 @@ def writer_node(state: WarangalEyeState):
 
 # STEP 7: Sender Agent
 def sender_node(state: WarangalEyeState):
+    status = state.get("research_status", "failed")
+    has_valid_data = bool(state.get("valid_hospitals"))
+    explicitly_enabled = state.get("email_enabled", False)
+    allow_partial = state.get("allow_partial_email", False)
+
+    allowed_status = (
+        status == "successful"
+        or (status == "partial" and allow_partial)
+    )
+
+    if not explicitly_enabled:
+        print("\n[Sender] Email sending disabled (dry run).")
+        return {"email_sent": False, "email_status": "dry_run"}
+
+    if status == "partial" and allow_partial and has_valid_data:
+        print(
+            "\n[Sender] Delivering verified partial results under the "
+            "explicit partial-delivery policy."
+        )
+
+    if not allowed_status or not has_valid_data:
+        print(
+            "\n[Sender] Email withheld: research status or validated "
+            "hospital data does not meet delivery policy."
+        )
+        return {"email_sent": False, "email_status": "withheld"}
+
     print("\n[Sender] Sending daily email digest...")
-
     result = send_email(state["html_content"])
-
-    return {"email_sent": result}
+    return {
+        "email_sent": result,
+        "email_status": "sent" if result else "failed",
+    }
 
 
 # Build the LangGraph workflow
@@ -309,7 +504,10 @@ def build_workflow():
 
 # Run the complete workflow
 
-def run_warangaleye():
+def run_warangaleye(
+    email_enabled: bool | None = None,
+    allow_partial_email: bool | None = None,
+):
 
     print("\n======================================")
     print("     WARANGALEYE AGENT STARTED")
@@ -320,7 +518,28 @@ def run_warangaleye():
 
     app = build_workflow()
 
-    result = app.invoke({})
+    if email_enabled is None:
+        event_name = os.getenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+        dry_run = os.getenv(
+            "WARANGALEYE_DRY_RUN", "true"
+        ).strip().lower() == "true"
+        authorize_production = os.getenv(
+            "WARANGALEYE_AUTHORIZE_PRODUCTION", "false"
+        ).strip().lower() == "true"
+        email_enabled = email_delivery_enabled(
+            event_name,
+            dry_run,
+            authorize_production,
+        )
+    if allow_partial_email is None:
+        allow_partial_email = os.getenv(
+            "WARANGALEYE_ALLOW_PARTIAL_EMAIL", "false"
+        ).strip().lower() == "true"
+
+    result = app.invoke({
+        "email_enabled": email_enabled,
+        "allow_partial_email": allow_partial_email,
+    })
 
     print("\n======================================")
     print("     WORKFLOW EXECUTION COMPLETED")

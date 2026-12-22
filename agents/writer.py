@@ -5,26 +5,85 @@ Generates a professional HTML email digest.
 """
 
 from html import escape
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from schemas.hospital import Hospital
-from database.db import ROSTER_RULES, is_official_branch_url
+from database.db import (
+    ROSTER_RULES,
+    is_official_branch_url,
+    is_official_doctor_profile_url,
+)
 
 
-def format_evidence(evidence):
-    """Format information with its source link."""
+def _is_http_url(value):
+    if not isinstance(value, str) or not value.strip():
+        return False
+
+    try:
+        parsed = urlsplit(value.strip())
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+        ):
+            return False
+        parsed.port
+        return True
+    except ValueError:
+        return False
+
+
+def format_evidence(
+    evidence,
+    include_source=True,
+    include_source_note=True,
+):
+    """Format information, optionally including its source link."""
 
     value = escape(evidence.value)
 
     if (
-        evidence.value != "Not available"
-        and evidence.source_url
-        and evidence.source_url.startswith(("https://", "http://"))
+        include_source
+        and evidence.value != "Not available"
+        and _is_http_url(evidence.source_url)
     ):
         url = escape(evidence.source_url, quote=True)
         return f'{value} <a href="{url}">View source</a>'
 
+    if (
+        include_source_note
+        and evidence.value != "Not available"
+        and evidence.source_note
+    ):
+        note = escape(evidence.source_note)
+        return f"{value} <span>({note})</span>"
+
     return value
+
+
+def format_link(evidence, label="Open link"):
+    """Link to the evidence value and cite its source separately."""
+
+    value = evidence.value.strip()
+    if value == "Not available" or not value:
+        return "Not available"
+
+    displayed_value = escape(value)
+    if not _is_http_url(value):
+        return displayed_value
+
+    destination_url = escape(value, quote=True)
+    link = (
+        f'<a href="{destination_url}">{escape(label)}</a>'
+    )
+
+    source = evidence.source_url
+    if source and source != value and _is_http_url(source):
+        link += (
+            f' <a href="{escape(source, quote=True)}">'
+            "View source</a>"
+        )
+
+    return f"{displayed_value} {link}"
 
 
 def is_verified_doctor_for_hospital(doctor, hospital):
@@ -46,6 +105,11 @@ def is_verified_doctor_for_hospital(doctor, hospital):
             association_value.lower() == roster_rule["association"].lower()
             and bool(doctor.source_urls)
             and all(
+                is_official_branch_url(url, roster_rule)
+                or is_official_doctor_profile_url(url, roster_rule)
+                for url in doctor.source_urls
+            )
+            and any(
                 is_official_branch_url(url, roster_rule)
                 for url in doctor.source_urls
             )
@@ -103,15 +167,24 @@ def generate_email_digest(
             "</p>"
         )
 
+    elif research_status == "snapshot":
+        research_notice = (
+            "<p>"
+            "Saved database records are displayed. No live research "
+            "or email delivery was run."
+            "</p>"
+        )
+
     else:
         research_notice = (
             "<p style='color: #b7791f; font-weight: bold;'>"
             "Today's research could not be completed successfully. "
-            "This digest contains previously saved information."
+            "Previously saved database records are not included."
             "</p>"
         )
 
-
+    if research_status == "failed":
+        hospitals = []
 
     hospital_sections = ""
 
@@ -122,6 +195,9 @@ def generate_email_digest(
         if hospital_key in fresh_hospital_names:
             freshness_status = "Updated today"
             status_color = "#16803c"
+        elif research_status in {"successful", "partial"}:
+            freshness_status = "Researched today; no saved changes"
+            status_color = "#087f8c"
         else:
             freshness_status = "Previously saved"
             status_color = "#b7791f"
@@ -130,7 +206,7 @@ def generate_email_digest(
 
         for facility in hospital.facilities:
             facilities += (
-                f"<li>{format_evidence(facility)}</li>"
+                f"<li>{format_evidence(facility, include_source=False)}</li>"
             )
 
         if not facilities:
@@ -145,16 +221,9 @@ def generate_email_digest(
 
             doctors += f"""
                 <div class="doctor">
-                    <strong>{format_evidence(doctor.name)}</strong>
-                    <p>Qualification: {format_evidence(doctor.qualification)}</p>
-                    <p>Specialization: {format_evidence(doctor.specialization)}</p>
-                    <p>Experience: {format_evidence(doctor.experience)}</p>
-                    <p>Hospital Association:
-                        {format_evidence(doctor.hospital_association)}
-                    </p>
-                    <p>Consultation Timings:
-                        {format_evidence(doctor.consultation_timings)}
-                    </p>
+                    <strong>{format_evidence(doctor.name, include_source=False)}</strong>
+                    <p><strong>Specialization:</strong> {format_evidence(doctor.specialization, include_source=False)}</p>
+                    <p><strong>Experience:</strong> {format_evidence(doctor.experience, include_source=False, include_source_note=False)}</p>
                 </div>
             """
 
@@ -165,7 +234,7 @@ def generate_email_digest(
 
         hospital_sections += f"""
         <div class="hospital">
-            <h2>{format_evidence(hospital.hospital_name)}</h2>
+            <h2>{format_evidence(hospital.hospital_name, include_source=False)}</h2>
 
             <p style="color: {status_color}; font-weight: bold;">
                 Record status: {freshness_status}
@@ -175,16 +244,13 @@ def generate_email_digest(
                 {format_evidence(hospital.address)}</p>
 
             <p><strong>Contact:</strong>
-                {format_evidence(hospital.contact_number)}</p>
+                {format_evidence(hospital.contact_number, include_source=False)}</p>
 
             <p><strong>Working Hours:</strong>
-                {format_evidence(hospital.working_hours)}</p>
+                {format_evidence(hospital.working_hours, include_source=False)}</p>
 
             <p><strong>Website:</strong>
-                {format_evidence(hospital.website)}</p>
-
-            <p><strong>Rating:</strong>
-                {format_evidence(hospital.rating)}</p>
+                {format_link(hospital.website, "Visit website")}</p>
 
             <h3>Facilities</h3>
             <ul>{facilities}</ul>
@@ -217,19 +283,30 @@ def generate_email_digest(
     if not change_sections:
         change_sections = "<p>No changes detected.</p>"
 
+    if research_status == "snapshot":
+        change_sections = "<p>Change detection was not run.</p>"
+
     html_content = f"""
     <!DOCTYPE html>
     <html>
     <head>
         <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>WarangalEye Daily Digest</title>
+        <style>
+            @media only screen and (max-width: 600px) {{
+                body {{ padding: 8px !important; }}
+                .container {{ width: 100% !important; padding: 12px !important; }}
+                .hospital, .doctor, .change {{ padding: 12px !important; }}
+            }}
+        </style>
     </head>
 
     <body style="font-family: Arial, sans-serif;
                  background-color: #f4f7fa;
                  padding: 20px;">
 
-        <div style="max-width: 700px; margin: auto;
+        <div class="container" style="max-width: 700px; margin: auto;
                     background: white; padding: 25px;
                     border-radius: 10px;">
 
