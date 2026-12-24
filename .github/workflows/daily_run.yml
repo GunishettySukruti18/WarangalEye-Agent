@@ -33,7 +33,7 @@ jobs:
   run-warangaleye:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
 
     steps:
       - name: Checkout project
@@ -79,6 +79,17 @@ jobs:
           GMAIL_RECEIVER: ${{ (github.event_name == 'schedule' || (inputs.dry_run == false && inputs.authorize_production == true)) && secrets.GMAIL_RECEIVER || '' }}
         run: |
           python -m workflow.workflow
+
+      - name: Commit refreshed digest and database
+        if: success() && github.event_name != 'pull_request'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add daily_digest.html database/warangaleye.db
+          if ! git diff --cached --quiet; then
+            git commit -m "Update daily WarangalEye digest"
+            git push
+          fi
 
       - name: Save email delivery ledger
         if: always() && hashFiles('database/email_delivery_ledger.json') != ''
