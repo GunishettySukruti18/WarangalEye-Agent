@@ -450,20 +450,27 @@ def writer_node(state: WarangalEyeState):
 # STEP 7: Sender Agent
 def sender_node(state: WarangalEyeState):
     status = state.get("research_status", "failed")
-    has_valid_data = bool(state.get("valid_hospitals"))
+    use_committed_digest = state.get("use_committed_digest", False)
+    has_valid_data = bool(state.get("valid_hospitals")) or use_committed_digest
     explicitly_enabled = state.get("email_enabled", False)
     allow_partial = state.get("allow_partial_email", False)
 
     allowed_status = (
         status == "successful"
         or (status == "partial" and allow_partial)
+        or use_committed_digest
     )
 
     if not explicitly_enabled:
         print("\n[Sender] Email sending disabled (dry run).")
         return {"email_sent": False, "email_status": "dry_run"}
 
-    if status == "partial" and allow_partial and has_valid_data:
+    if use_committed_digest and status != "successful":
+        print(
+            "\n[Sender] Sending the explicitly selected committed digest; "
+            "fresh research was unavailable."
+        )
+    elif status == "partial" and allow_partial and has_valid_data:
         print(
             "\n[Sender] Delivering verified partial results under the "
             "explicit partial-delivery policy."
@@ -482,8 +489,6 @@ def sender_node(state: WarangalEyeState):
         "email_sent": result,
         "email_status": "sent" if result else "failed",
     }
-
-
 # Build the LangGraph workflow
 def build_workflow():
 
@@ -560,7 +565,13 @@ def run_warangaleye(
     print("     WORKFLOW EXECUTION COMPLETED")
     print("======================================")
 
-    print(f"Email sent: {result.get('email_sent', False)}")
+    email_sent = result.get("email_sent", False)
+    email_status = result.get("email_status", "unknown")
+    print(f"Email sent: {email_sent}")
+    if email_enabled and not email_sent:
+        raise RuntimeError(
+            f"Authorized email delivery did not complete (status: {email_status})."
+        )
 
 
 if __name__ == "__main__":
