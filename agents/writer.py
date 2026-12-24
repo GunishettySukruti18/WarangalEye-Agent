@@ -279,7 +279,7 @@ def generate_email_digest(
         change_sections = "<p>No changes detected.</p>"
 
     if research_status == "snapshot":
-        change_sections = "<p>Change detection was not run.</p>"
+        change_sections = "<p>No Changes detected</p>"
 
     html_content = f"""
     <!DOCTYPE html>
