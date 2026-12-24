@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from agents.writer import generate_email_digest
 from database import db
 from schemas.doctor import Doctor, Evidence
@@ -401,6 +403,46 @@ def test_manual_dispatch_requires_explicit_authorization():
         dry_run=True,
         authorize_production=False,
     )
+
+
+def test_writer_uses_committed_digest_without_overwriting(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    committed_html = "<html><body>Updated digest</body></html>"
+    digest_path = tmp_path / "daily_digest.html"
+    digest_path.write_text(committed_html, encoding="utf-8")
+    monkeypatch.setattr(
+        wf,
+        "generate_email_digest",
+        lambda *args, **kwargs: pytest.fail(
+            "Committed HTML should be used instead of regeneration."
+        ),
+    )
+
+    result = wf.writer_node({
+        "use_committed_digest": True,
+        "digest_hospitals": [],
+        "changes": [],
+        "fresh_hospital_names": [],
+    })
+
+    assert result["html_content"] == committed_html
+    assert digest_path.read_text(encoding="utf-8") == committed_html
+
+
+def test_writer_rejects_empty_committed_digest(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "daily_digest.html").write_text("", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="daily_digest.html is empty"):
+        wf.writer_node({
+            "use_committed_digest": True,
+            "digest_hospitals": [],
+            "changes": [],
+            "fresh_hospital_names": [],
+        })
 
 
 def test_sender_withholds_failed_or_empty_research(monkeypatch):

@@ -56,6 +56,7 @@ class WarangalEyeState(TypedDict, total=False):
     research_status: str
     email_enabled: bool
     allow_partial_email: bool
+    use_committed_digest: bool
 
 
 def email_delivery_enabled(
@@ -419,23 +420,30 @@ def database_node(state: WarangalEyeState):
 
 # STEP 6: Writer Agent
 def writer_node(state: WarangalEyeState):
-    print("\n[Writer] Generating HTML email digest...")
+    print("\n[Writer] Preparing HTML email digest...")
 
-    html_content = generate_email_digest(
-        state["digest_hospitals"],
-        state["changes"],
-        fresh_hospital_names=state["fresh_hospital_names"],
-        research_status=state.get("research_status", "failed")
-    )
+    if state.get("use_committed_digest", False):
+        with open("daily_digest.html", encoding="utf-8") as file:
+            html_content = file.read()
+        if not html_content.strip():
+            raise ValueError("Committed daily_digest.html is empty.")
+        print("Using committed HTML digest.")
+    else:
+        html_content = generate_email_digest(
+            state["digest_hospitals"],
+            state["changes"],
+            fresh_hospital_names=state["fresh_hospital_names"],
+            research_status=state.get("research_status", "failed")
+        )
 
-    with open(
-        "daily_digest.html",
-        "w",
-        encoding="utf-8"
-    ) as file:
-        file.write(html_content)
+        with open(
+            "daily_digest.html",
+            "w",
+            encoding="utf-8"
+        ) as file:
+            file.write(html_content)
 
-    print("HTML digest generated successfully.")
+        print("HTML digest generated successfully.")
 
     return {"html_content": html_content}
 
@@ -535,10 +543,17 @@ def run_warangaleye(
         allow_partial_email = os.getenv(
             "WARANGALEYE_ALLOW_PARTIAL_EMAIL", "false"
         ).strip().lower() == "true"
+    use_committed_digest = (
+        os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and os.getenv(
+            "WARANGALEYE_USE_COMMITTED_DIGEST", "false"
+        ).strip().lower() == "true"
+    )
 
     result = app.invoke({
         "email_enabled": email_enabled,
         "allow_partial_email": allow_partial_email,
+        "use_committed_digest": use_committed_digest,
     })
 
     print("\n======================================")

@@ -23,6 +23,11 @@ on:
         required: true
         type: boolean
         default: false
+      use_committed_digest:
+        description: "Send the checked-in daily_digest.html instead of regenerating the email body"
+        required: true
+        type: boolean
+        default: false
 
 jobs:
   run-warangaleye:
@@ -67,6 +72,7 @@ jobs:
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           WARANGALEYE_DRY_RUN: ${{ inputs.dry_run }}
           WARANGALEYE_AUTHORIZE_PRODUCTION: ${{ inputs.authorize_production }}
+          WARANGALEYE_USE_COMMITTED_DIGEST: ${{ inputs.use_committed_digest }}
           WARANGALEYE_ALLOW_PARTIAL_EMAIL: "false"
           GMAIL_SENDER: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.authorize_production == true)) && secrets.GMAIL_SENDER || '' }}
           GMAIL_APP_PASSWORD: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && inputs.authorize_production == true)) && secrets.GMAIL_APP_PASSWORD || '' }}
