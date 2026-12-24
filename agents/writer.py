@@ -168,12 +168,7 @@ def generate_email_digest(
         )
 
     elif research_status == "snapshot":
-        research_notice = (
-            "<p>"
-            "Saved database records are displayed. No live research "
-            "or email delivery was run."
-            "</p>"
-        )
+        research_notice = ""
 
     else:
         research_notice = (
