@@ -7,8 +7,9 @@ concurrency:
 
 on:
   schedule:
-    # Runs every day at 10:00 AM IST (04:30 UTC)
-    - cron: "30 4 * * *"
+    # Runs every day at 10:00 AM IST
+    - cron: "0 10 * * *"
+      timezone: "Asia/Kolkata"
 
   # Allows manual execution from GitHub
   workflow_dispatch:

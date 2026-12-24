@@ -422,7 +422,16 @@ def database_node(state: WarangalEyeState):
 def writer_node(state: WarangalEyeState):
     print("\n[Writer] Preparing HTML email digest...")
 
-    if state.get("use_committed_digest", False):
+    use_committed_digest = state.get("use_committed_digest", False)
+    if (
+        not use_committed_digest
+        and os.getenv("GITHUB_EVENT_NAME") == "schedule"
+        and state.get("research_status") != "successful"
+    ):
+        use_committed_digest = True
+        print("Fresh research unavailable; using committed digest for scheduled email.")
+
+    if use_committed_digest:
         with open("daily_digest.html", encoding="utf-8") as file:
             html_content = file.read()
         if not html_content.strip():
@@ -445,7 +454,7 @@ def writer_node(state: WarangalEyeState):
 
         print("HTML digest generated successfully.")
 
-    return {"html_content": html_content}
+    return {"html_content": html_content, "use_committed_digest": use_committed_digest}
 
 # STEP 7: Sender Agent
 def sender_node(state: WarangalEyeState):
