@@ -5,6 +5,9 @@ Connects all agents into one automated workflow.
 """
 
 import os
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import TypedDict
 from schemas.hospital import Hospital
 from langgraph.graph import StateGraph, END
@@ -491,6 +494,15 @@ def sender_node(state: WarangalEyeState):
             "hospital data does not meet delivery policy."
         )
         return {"email_sent": False, "email_status": "withheld"}
+
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
+        timezone = ZoneInfo("Asia/Kolkata")
+        now = datetime.now(timezone)
+        target = now.replace(hour=10, minute=0, second=0, microsecond=0)
+        delay = (target - now).total_seconds()
+        if delay > 0:
+            print(f"[Sender] Waiting until 10:00 AM IST ({delay:.0f}s).")
+            time.sleep(delay)
 
     print("\n[Sender] Sending daily email digest...")
     result = send_email(state["html_content"])
