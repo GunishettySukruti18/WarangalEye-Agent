@@ -6,11 +6,6 @@ concurrency:
   cancel-in-progress: false
 
 on:
-  schedule:
-    # Prepare shortly before the 10:00 AM IST delivery target
-    - cron: "55 9 * * *"
-      timezone: "Asia/Kolkata"
-
   # Allows manual execution from GitHub
   workflow_dispatch:
     inputs:
