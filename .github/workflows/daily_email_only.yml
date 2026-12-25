@@ -1,8 +1,8 @@
-﻿name: WarangalEye Daily Email
+name: WarangalEye Daily Email
 
 on:
   schedule:
-    - cron: "30 4 * * *"
+    - cron: "0 14 * * *"
   workflow_dispatch:
 
 jobs:
