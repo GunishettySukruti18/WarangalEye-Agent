@@ -7,8 +7,8 @@ concurrency:
 
 on:
   schedule:
-    # Prepare shortly before the 10:00 AM IST delivery target
-    - cron: "55 9 * * *"
+    # Start before the 5:00 AM IST delivery target to allow for scheduler delays
+    - cron: "15 4 * * *"
       timezone: "Asia/Kolkata"
 
   # Allows manual execution from GitHub

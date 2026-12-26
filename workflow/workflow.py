@@ -498,10 +498,10 @@ def sender_node(state: WarangalEyeState):
     if os.getenv("GITHUB_EVENT_NAME") == "schedule":
         timezone = ZoneInfo("Asia/Kolkata")
         now = datetime.now(timezone)
-        target = now.replace(hour=10, minute=0, second=0, microsecond=0)
+        target = now.replace(hour=5, minute=0, second=0, microsecond=0)
         delay = (target - now).total_seconds()
         if delay > 0:
-            print(f"[Sender] Waiting until 10:00 AM IST ({delay:.0f}s).")
+            print(f"[Sender] Waiting until 5:00 AM IST ({delay:.0f}s).")
             time.sleep(delay)
 
     print("\n[Sender] Sending daily email digest...")
