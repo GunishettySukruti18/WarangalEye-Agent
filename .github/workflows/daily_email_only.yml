@@ -1,0 +1,47 @@
+name: WarangalEye Daily Email
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+      timezone: "Asia/Kolkata"
+  workflow_dispatch:
+
+jobs:
+  send-daily-email:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out project
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install email dependency
+        run: python -m pip install python-dotenv
+
+      - name: Restore email delivery ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: database/email_delivery_ledger.json
+          key: warangaleye-email-ledger-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            warangaleye-email-ledger-
+
+      - name: Send the email-only digest
+        env:
+          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          GMAIL_RECEIVER: ${{ secrets.GMAIL_RECEIVER }}
+        run: python -m tools.send_static_digest
+
+      - name: Save email delivery ledger
+        if: always() && hashFiles('database/email_delivery_ledger.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: database/email_delivery_ledger.json
+          key: warangaleye-email-ledger-${{ github.run_id }}-${{ github.run_attempt }}
